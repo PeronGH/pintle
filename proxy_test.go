@@ -174,7 +174,9 @@ func TestServeTCPForward(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- serveTCPForward(ctx, ln, dialFakeTarget, "db.internal:5432", log.New(t.Output(), "", 0)) }()
+	go func() {
+		done <- serveTCPForward(ctx, ln, dialFakeTarget, "db.internal:5432", log.New(t.Output(), "", 0))
+	}()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
