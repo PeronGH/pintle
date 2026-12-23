@@ -326,17 +326,6 @@ func (c *controlClient) fetchPAPOPs(ctx context.Context) ([]POP, error) {
 	return pops, nil
 }
 
-func (c *controlClient) fetchPOPs(ctx context.Context, line string) ([]POP, error) {
-	switch line {
-	case "ia", "ga":
-		return c.fetchIAAndGAPOPs(ctx)
-	case "pa":
-		return c.fetchPAPOPs(ctx)
-	default:
-		return nil, fmt.Errorf("unsupported line %q (expected ia, ga, or pa)", line)
-	}
-}
-
 func selectPOP(pops []POP, line, override string) (POP, error) {
 	override = strings.TrimSpace(override)
 	if override != "" {

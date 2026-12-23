@@ -203,17 +203,17 @@ func TestLoginFlowAndControlFetch(t *testing.T) {
 	if err != nil || !strings.Contains(string(attr), `"user_id":"emp_1"`) {
 		t.Fatalf("fetchUserAttr = %s, err=%v", string(attr), err)
 	}
-	iaPOPs, err := cc.fetchPOPs(context.Background(), "ga")
+	iaPOPs, err := cc.fetchIAAndGAPOPs(context.Background())
 	if err != nil {
-		t.Fatalf("fetchPOPs ga: %v", err)
+		t.Fatalf("fetchIAAndGAPOPs: %v", err)
 	}
 	if len(iaPOPs) != 2 || iaPOPs[0].Server != "https://ia1.example:2115" ||
 		iaPOPs[1].Region != "asia-sg" || iaPOPs[1].SNI != "ztna.example" || iaPOPs[1].Priority != 50 {
 		t.Fatalf("unexpected IA/GA POPs: %+v", iaPOPs)
 	}
-	paPOPs, err := cc.fetchPOPs(context.Background(), "pa")
+	paPOPs, err := cc.fetchPAPOPs(context.Background())
 	if err != nil {
-		t.Fatalf("fetchPOPs pa: %v", err)
+		t.Fatalf("fetchPAPOPs: %v", err)
 	}
 	if len(paPOPs) != 2 || paPOPs[0].Server != "https://pa-high.example:2117" || paPOPs[0].SNI != "ztna.example" {
 		t.Fatalf("unexpected PA POPs (priority sort): %+v", paPOPs)
@@ -355,5 +355,46 @@ func TestRacePOPsAndReuseFirstConn(t *testing.T) {
 
 	if _, _, err := racePOPs(context.Background(), []POP{{Server: "https://" + brokenLn.Addr().String()}}); err == nil {
 		t.Fatal("expected error when all POPs fail TLS")
+	}
+}
+
+func TestParseListenSpecs(t *testing.T) {
+	specs, err := parseListenSpecs([]string{
+		"1080=ga",
+		"0.0.0.0:1081=ga@198.51.100.10:2115",
+		":1082=ga@https://198.51.100.10:2115",
+		"18080=pa/app.internal:443",
+		"[::1]:18081=pa@https://203.0.113.20:2117/db.internal:5432",
+	})
+	if err != nil {
+		t.Fatalf("parseListenSpecs: %v", err)
+	}
+	want := []listenSpec{
+		{Listen: "127.0.0.1:1080", Line: "ga"},
+		{Listen: "0.0.0.0:1081", Line: "ga", Server: "https://198.51.100.10:2115"},
+		{Listen: ":1082", Line: "ga", Server: "https://198.51.100.10:2115"},
+		{Listen: "127.0.0.1:18080", Line: "pa", Remote: "app.internal:443"},
+		{Listen: "[::1]:18081", Line: "pa", Server: "https://203.0.113.20:2117", Remote: "db.internal:5432"},
+	}
+	for i, w := range want {
+		if specs[i] != w {
+			t.Errorf("spec[%d] = %+v, want %+v", i, specs[i], w)
+		}
+	}
+
+	invalid := [][]string{
+		{"ga"},
+		{"=ga"},
+		{"99999=ga"},
+		{"1080=unknown"},
+		{"1080=ga@"},
+		{"1080=pa/"},
+		{"1080=pa/no-port"},
+		{"1080=ga", "127.0.0.1:1080=pa"},
+	}
+	for _, tc := range invalid {
+		if _, err := parseListenSpecs(tc); err == nil {
+			t.Errorf("parseListenSpecs(%v) succeeded, want error", tc)
+		}
 	}
 }

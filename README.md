@@ -10,8 +10,9 @@ go build -o yunshu .
 # Authenticate via browser SSO and write ./yunshu-auth.json (mode 0600)
 ./yunshu login --server https://ztna.example.com:8443 --corp acme
 
-# Start the local mixed SOCKS5 + HTTP proxy using ./yunshu-auth.json (--line ia, ga, or pa)
-./yunshu connect --line pa
+# Listen on one or more local ports (<listen>=<line>[@<server>][/<remote>])
+./yunshu listen 1080=ga 1081=pa
+./yunshu listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443
 
 # List available IA/GA and PA POP servers
 ./yunshu servers
@@ -22,12 +23,10 @@ go build -o yunshu .
 
 Re-running `./yunshu login` reuses `control_server`, `corp_code`, `source_id`, and `device_id` from the existing auth file.
 
-Both SOCKS5 and HTTP proxy clients share the same `--listen` address (default `127.0.0.1:1080`):
+Bare ports bind to `127.0.0.1`; omitting `/<remote>` exposes a mixed SOCKS5 + HTTP proxy on the same port:
 
 ```bash
 curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 curl -x http://127.0.0.1:1080 https://example.com/
 curl -x http://127.0.0.1:1080 http://example.com/
 ```
-
-Additional direct TCP port forwards can be passed with repeatable `--remote` flags (e.g. `--remote 127.0.0.1:18080:app.internal:443`).

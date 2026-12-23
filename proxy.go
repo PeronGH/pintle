@@ -77,6 +77,34 @@ func serveMixedProxy(ctx context.Context, ln net.Listener, dial dialFunc, logger
 	}
 }
 
+// serveTCPForward forwards accepted TCP connections on ln to target via dial
+// until ctx is done.
+func serveTCPForward(ctx context.Context, ln net.Listener, dial dialFunc, target string, logger *log.Logger) error {
+	context.AfterFunc(ctx, func() { _ = ln.Close() })
+
+	for {
+		src, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			return err
+		}
+		go func() {
+			defer src.Close()
+			dialCtx, cancel := context.WithTimeout(ctx, dialTimeout)
+			dst, err := dial(dialCtx, "tcp", target)
+			cancel()
+			if err != nil {
+				logger.Printf("tcp forward %s -> %s: %v", ln.Addr(), target, err)
+				return
+			}
+			defer dst.Close()
+			cio.Pipe(src, dst)
+		}()
+	}
+}
+
 // remoteResolver leaves hostnames unresolved so the POP resolves them.
 type remoteResolver struct{}
 

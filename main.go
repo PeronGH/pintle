@@ -12,6 +12,8 @@ import (
 	"net"
 	"os"
 	"os/signal"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"text/tabwriter"
@@ -42,30 +44,42 @@ func newRootCmd() *cobra.Command {
 	}
 
 	rootCmd.PersistentFlags().StringVar(&authPath, "auth", defaultAuthFile, "path to auth JSON file")
-	rootCmd.AddCommand(newConnectCmd(&authPath), newLoginCmd(&authPath), newServersCmd(&authPath), newNACCmd(&authPath))
+	rootCmd.AddCommand(newListenCmd(&authPath), newLoginCmd(&authPath), newServersCmd(&authPath), newNACCmd(&authPath))
 	return rootCmd
 }
 
-func newConnectCmd(authPath *string) *cobra.Command {
-	var opts connectOptions
+func newListenCmd(authPath *string) *cobra.Command {
+	var opts listenOptions
 
 	cmd := &cobra.Command{
-		Use:   "connect",
-		Short: "Connect to a POP tunnel and expose a local mixed SOCKS5/HTTP proxy",
-		Args:  cobra.NoArgs,
-		RunE: func(cmd *cobra.Command, _ []string) error {
+		Use:   "listen <listen>=<line>[@<server>][/<remote>]...",
+		Short: "Listen on local ports forwarding over Yunshu POP tunnels",
+		Long: `Listen on one or more local ports forwarding over Yunshu POP tunnels.
+
+Each argument has the form <listen>=<line>[@<server>][/<remote>]:
+  <listen>  local port (e.g. 1080 -> 127.0.0.1:1080) or host:port
+  <line>    tunnel line: ia, ga, or pa
+  <server>  optional POP server override (defaults to fastest TLS handshake)
+  <remote>  optional host:port for direct TCP forwarding (omit for mixed SOCKS5+HTTP proxy)
+
+Listeners sharing the same <line> and <server> reuse a single tunnel.`,
+		Example: `  yunshu listen 1080=ga 1081=pa
+  yunshu listen 0.0.0.0:1080=ga@198.51.100.10:2115 1081=pa
+  yunshu listen 1081=pa 18080=pa/app.internal:443`,
+		Args: cobra.MinimumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			specs, err := parseListenSpecs(args)
+			if err != nil {
+				return err
+			}
 			opts.AuthPath = *authPath
-			return runConnect(cmd.Context(), opts)
+			opts.Specs = specs
+			return runListen(cmd.Context(), opts)
 		},
 	}
 
-	cmd.Flags().StringVar(&opts.Line, "line", "", "tunnel line: ia, ga, or pa (required)")
-	cmd.Flags().StringVar(&opts.Listen, "listen", "127.0.0.1:1080", "local mixed SOCKS5 + HTTP proxy address (empty disables)")
-	cmd.Flags().StringVar(&opts.Server, "server", "", "POP server override (defaults to fastest TLS handshake for --line)")
-	cmd.Flags().StringArrayVar(&opts.Remotes, "remote", nil, "additional direct Chisel TCP remote, e.g. 127.0.0.1:18080:example.com:443 (repeatable)")
-	cmd.Flags().StringVar(&opts.UpstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach the POP")
+	cmd.Flags().StringVar(&opts.UpstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach POPs")
 	cmd.Flags().BoolVarP(&opts.Verbose, "verbose", "v", false, "enable verbose logging")
-	_ = cmd.MarkFlagRequired("line")
 	return cmd
 }
 
@@ -185,17 +199,130 @@ func newNACCmd(authPath *string) *cobra.Command {
 	return cmd
 }
 
-type connectOptions struct {
+type listenSpec struct {
+	Listen string
+	Line   string
+	Server string
+	Remote string
+}
+
+type listenOptions struct {
 	AuthPath      string
-	Listen        string
-	Line          string
-	Server        string
-	Remotes       []string
+	Specs         []listenSpec
 	UpstreamProxy string
 	Verbose       bool
 }
 
-func runConnect(ctx context.Context, opts connectOptions) error {
+type tunnelKey struct {
+	line   string
+	server string
+}
+
+func parseListenSpecs(args []string) ([]listenSpec, error) {
+	specs := make([]listenSpec, 0, len(args))
+	seen := make(map[string]struct{}, len(args))
+	for _, raw := range args {
+		spec, err := parseListenSpec(raw)
+		if err != nil {
+			return nil, err
+		}
+		if _, port, _ := net.SplitHostPort(spec.Listen); port != "0" {
+			if _, dup := seen[spec.Listen]; dup {
+				return nil, fmt.Errorf("duplicate listen address %q", spec.Listen)
+			}
+			seen[spec.Listen] = struct{}{}
+		}
+		specs = append(specs, spec)
+	}
+	return specs, nil
+}
+
+func parseListenSpec(raw string) (listenSpec, error) {
+	listenPart, rhs, ok := strings.Cut(raw, "=")
+	if !ok {
+		return listenSpec{}, fmt.Errorf("invalid spec %q (expected <listen>=<line>[@<server>][/<remote>])", raw)
+	}
+	listenAddr, err := parseListenAddr(listenPart)
+	if err != nil {
+		return listenSpec{}, fmt.Errorf("invalid spec %q: %w", raw, err)
+	}
+
+	var line, server, remote string
+	if linePart, rest, hasAt := strings.Cut(rhs, "@"); hasAt {
+		line = linePart
+		searchFrom := 0
+		if i := strings.Index(rest, "://"); i >= 0 {
+			searchFrom = i + 3
+		}
+		server = rest
+		if rel := strings.IndexByte(rest[searchFrom:], '/'); rel >= 0 {
+			idx := searchFrom + rel
+			server = rest[:idx]
+			remote = rest[idx+1:]
+			if remote == "" {
+				return listenSpec{}, fmt.Errorf("invalid spec %q: empty remote target", raw)
+			}
+		}
+		server = strings.TrimRight(strings.TrimSpace(server), "/")
+		if server == "" {
+			return listenSpec{}, fmt.Errorf("invalid spec %q: empty POP server after '@'", raw)
+		}
+		if !strings.Contains(server, "://") {
+			server = "https://" + server
+		}
+		if _, err := popDialAddr(server); err != nil {
+			return listenSpec{}, fmt.Errorf("invalid spec %q: %w", raw, err)
+		}
+	} else {
+		var hasSlash bool
+		line, remote, hasSlash = strings.Cut(rhs, "/")
+		if hasSlash && remote == "" {
+			return listenSpec{}, fmt.Errorf("invalid spec %q: empty remote target", raw)
+		}
+	}
+
+	line = strings.TrimSpace(line)
+	switch line {
+	case "ia", "ga", "pa":
+	default:
+		return listenSpec{}, fmt.Errorf("invalid spec %q: unsupported line %q (expected ia, ga, or pa)", raw, line)
+	}
+	if remote != "" {
+		host, port, err := net.SplitHostPort(remote)
+		if err != nil || host == "" || port == "" {
+			return listenSpec{}, fmt.Errorf("invalid spec %q: invalid remote %q (expected host:port)", raw, remote)
+		}
+	}
+	return listenSpec{
+		Listen: listenAddr,
+		Line:   line,
+		Server: server,
+		Remote: remote,
+	}, nil
+}
+
+func parseListenAddr(raw string) (string, error) {
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		return "", errors.New("empty listen address")
+	}
+	if port, err := strconv.Atoi(raw); err == nil {
+		if port < 0 || port > 65535 {
+			return "", fmt.Errorf("invalid port %q", raw)
+		}
+		return net.JoinHostPort("127.0.0.1", raw), nil
+	}
+	_, portStr, err := net.SplitHostPort(raw)
+	if err != nil {
+		return "", fmt.Errorf("invalid listen address %q: %w", raw, err)
+	}
+	if port, err := strconv.Atoi(portStr); err != nil || port < 0 || port > 65535 {
+		return "", fmt.Errorf("invalid listen port %q", raw)
+	}
+	return raw, nil
+}
+
+func runListen(ctx context.Context, opts listenOptions) error {
 	auth, err := loadAuth(opts.AuthPath)
 	if err != nil {
 		return err
@@ -205,9 +332,39 @@ func runConnect(ctx context.Context, opts connectOptions) error {
 		return err
 	}
 
+	type tunnelGroup struct {
+		key         tunnelKey
+		specs       []listenSpec
+		pop         POP
+		client      *chclient.Client
+		closeUnused func()
+	}
+	var (
+		groups   []*tunnelGroup
+		byKey    = make(map[tunnelKey]*tunnelGroup)
+		needIAGA bool
+		needPA   bool
+	)
+	for _, s := range opts.Specs {
+		key := tunnelKey{line: s.Line, server: s.Server}
+		grp, ok := byKey[key]
+		if !ok {
+			grp = &tunnelGroup{key: key}
+			byKey[key] = grp
+			groups = append(groups, grp)
+			if s.Line == "pa" {
+				needPA = true
+			} else {
+				needIAGA = true
+			}
+		}
+		grp.specs = append(grp.specs, s)
+	}
+
 	var (
 		userAttr json.RawMessage
-		pops     []POP
+		iaPOPs   []POP
+		paPOPs   []POP
 	)
 	fetchGroup, fetchCtx := errgroup.WithContext(ctx)
 	fetchGroup.Go(func() error {
@@ -215,79 +372,133 @@ func runConnect(ctx context.Context, opts connectOptions) error {
 		userAttr, err = cc.fetchUserAttr(fetchCtx)
 		return err
 	})
-	fetchGroup.Go(func() error {
-		var err error
-		pops, err = cc.fetchPOPs(fetchCtx, opts.Line)
-		return err
-	})
+	if needIAGA {
+		fetchGroup.Go(func() error {
+			var err error
+			iaPOPs, err = cc.fetchIAAndGAPOPs(fetchCtx)
+			return err
+		})
+	}
+	if needPA {
+		fetchGroup.Go(func() error {
+			var err error
+			paPOPs, err = cc.fetchPAPOPs(fetchCtx)
+			return err
+		})
+	}
 	if err := fetchGroup.Wait(); err != nil {
 		return err
 	}
 
-	var (
-		pop        POP
-		dialTLSCtx func(context.Context, string, string) (net.Conn, error)
-	)
-	if opts.Server != "" || opts.UpstreamProxy != "" || len(pops) <= 1 {
-		pop, err = selectPOP(pops, opts.Line, opts.Server)
-		if err != nil {
-			return err
+	defer func() {
+		for _, grp := range groups {
+			if grp.closeUnused != nil {
+				grp.closeUnused()
+			}
 		}
-	} else {
-		var firstConn net.Conn
-		pop, firstConn, err = racePOPs(ctx, pops)
-		if err != nil {
-			return err
-		}
-		tlsDialer := &tls.Dialer{
-			NetDialer: &net.Dialer{Timeout: dialTimeout},
-			Config:    popTLSConfig(pop),
-		}
-		var closeUnused func()
-		dialTLSCtx, closeUnused = reuseFirstConn(firstConn, tlsDialer.DialContext)
-		defer closeUnused()
+	}()
+
+	setupGroup, setupCtx := errgroup.WithContext(ctx)
+	for _, grp := range groups {
+		setupGroup.Go(func() error {
+			pops := iaPOPs
+			if grp.key.line == "pa" {
+				pops = paPOPs
+			}
+			var (
+				pop        POP
+				dialTLSCtx func(context.Context, string, string) (net.Conn, error)
+				err        error
+			)
+			if grp.key.server != "" || opts.UpstreamProxy != "" || len(pops) <= 1 {
+				pop, err = selectPOP(pops, grp.key.line, grp.key.server)
+				if err != nil {
+					return err
+				}
+			} else {
+				var firstConn net.Conn
+				pop, firstConn, err = racePOPs(setupCtx, pops)
+				if err != nil {
+					return err
+				}
+				tlsDialer := &tls.Dialer{
+					NetDialer: &net.Dialer{Timeout: dialTimeout},
+					Config:    popTLSConfig(pop),
+				}
+				dialTLSCtx, grp.closeUnused = reuseFirstConn(firstConn, tlsDialer.DialContext)
+			}
+			client, err := chclient.NewClient(&chclient.Config{
+				Server:           pop.Server,
+				KeepAlive:        10 * time.Second,
+				MaxRetryCount:    -1,
+				MaxRetryInterval: 30 * time.Second,
+				Proxy:            opts.UpstreamProxy,
+				DialTLSContext:   dialTLSCtx,
+				TLS: chclient.TLSConfig{
+					SkipVerify: true,
+					ServerName: pop.SNI,
+				},
+				Yunshu: &chclient.YunshuConfig{
+					Token:    auth.Token,
+					Line:     grp.key.line,
+					UserAttr: userAttr,
+				},
+			})
+			if err != nil {
+				return err
+			}
+			client.Debug = opts.Verbose
+			grp.pop = pop
+			grp.client = client
+			return nil
+		})
 	}
-	client, err := chclient.NewClient(&chclient.Config{
-		Server:           pop.Server,
-		KeepAlive:        10 * time.Second,
-		MaxRetryCount:    -1,
-		MaxRetryInterval: 30 * time.Second,
-		Proxy:            opts.UpstreamProxy,
-		Remotes:          opts.Remotes,
-		DialTLSContext:   dialTLSCtx,
-		TLS: chclient.TLSConfig{
-			SkipVerify: true,
-			ServerName: pop.SNI,
-		},
-		Yunshu: &chclient.YunshuConfig{
-			Token:    auth.Token,
-			Line:     opts.Line,
-			UserAttr: userAttr,
-		},
-	})
-	if err != nil {
+	if err := setupGroup.Wait(); err != nil {
 		return err
 	}
-	client.Debug = opts.Verbose
+
+	type boundListener struct {
+		ln   net.Listener
+		spec listenSpec
+		grp  *tunnelGroup
+	}
+	bound := make([]boundListener, 0, len(opts.Specs))
+	for _, grp := range groups {
+		for _, spec := range grp.specs {
+			ln, err := net.Listen("tcp", spec.Listen)
+			if err != nil {
+				for _, b := range bound {
+					_ = b.ln.Close()
+				}
+				return err
+			}
+			bound = append(bound, boundListener{ln: ln, spec: spec, grp: grp})
+		}
+	}
+
+	logger := log.New(io.Discard, "", 0)
+	if opts.Verbose {
+		logger = log.Default()
+	}
 
 	g, ctx := errgroup.WithContext(ctx)
-	if opts.Listen != "" {
-		ln, err := net.Listen("tcp", opts.Listen)
-		if err != nil {
+	for _, b := range bound {
+		if b.spec.Remote == "" {
+			log.Printf("listening on %s -> %s (%s, SOCKS5+HTTP)", b.ln.Addr(), b.grp.pop.Server, b.grp.key.line)
+			g.Go(func() error { return serveMixedProxy(ctx, b.ln, b.grp.client.DialContext, logger) })
+		} else {
+			log.Printf("listening on %s -> %s via %s (%s)", b.ln.Addr(), b.spec.Remote, b.grp.pop.Server, b.grp.key.line)
+			g.Go(func() error { return serveTCPForward(ctx, b.ln, b.grp.client.DialContext, b.spec.Remote, logger) })
+		}
+	}
+	for _, grp := range groups {
+		if err := grp.client.Start(ctx); err != nil {
+			for _, b := range bound {
+				_ = b.ln.Close()
+			}
 			return err
 		}
-		logger := log.New(io.Discard, "", 0)
-		if opts.Verbose {
-			logger = log.Default()
-		}
-		log.Printf("mixed proxy listening on %s (SOCKS5 + HTTP)", ln.Addr())
-		g.Go(func() error { return serveMixedProxy(ctx, ln, client.DialContext, logger) })
+		g.Go(grp.client.Wait)
 	}
-
-	log.Printf("connecting to %s (line=%s)", pop.Server, opts.Line)
-	if err := client.Start(ctx); err != nil {
-		return err
-	}
-	g.Go(client.Wait)
 	return g.Wait()
 }

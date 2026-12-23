@@ -166,3 +166,34 @@ func TestMixedProxySocks5AndHTTP(t *testing.T) {
 		}
 	})
 }
+
+func TestServeTCPForward(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serveTCPForward(ctx, ln, dialFakeTarget, "db.internal:5432", log.New(t.Output(), "", 0)) }()
+	t.Cleanup(func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	})
+
+	c, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	_, _ = c.Write([]byte("hello"))
+	_ = c.(*net.TCPConn).CloseWrite()
+	got, err := io.ReadAll(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "tunnel[db.internal:5432]:hello"; string(got) != want {
+		t.Fatalf("got %q, want %q", string(got), want)
+	}
+}
