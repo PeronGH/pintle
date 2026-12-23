@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"net"
 	"net/http"
@@ -262,33 +263,55 @@ func TestLoginMultipleSourcesRequiresFlag(t *testing.T) {
 }
 
 func TestRacePOPsAndReuseFirstConn(t *testing.T) {
-	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	// A TCP listener that immediately drops connections simulates a node whose
+	// TCP port is open but TLS is broken.
+	brokenLn, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	deadAddr := closedLn.Addr().String()
-	_ = closedLn.Close()
+	defer brokenLn.Close()
+	go func() {
+		for {
+			c, err := brokenLn.Accept()
+			if err != nil {
+				return
+			}
+			_ = c.Close()
+		}
+	}()
 
-	liveLn, err := net.Listen("tcp", "127.0.0.1:0")
+	// Borrow a self-signed test certificate from httptest.NewTLSServer.
+	certSrv := httptest.NewTLSServer(nil)
+	certSrv.Close()
+
+	liveLn, err := tls.Listen("tcp", "127.0.0.1:0", certSrv.TLS)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer liveLn.Close()
 	liveAddr := liveLn.Addr().String()
 
-	accepted := make(chan net.Conn, 4)
+	seenSNI := make(chan string, 4)
 	go func() {
 		for {
 			c, err := liveLn.Accept()
 			if err != nil {
 				return
 			}
-			accepted <- c
+			go func(conn net.Conn) {
+				defer conn.Close()
+				tc := conn.(*tls.Conn)
+				if err := tc.Handshake(); err == nil {
+					seenSNI <- tc.ConnectionState().ServerName
+				}
+				var buf [1]byte
+				_, _ = tc.Read(buf[:])
+			}(c)
 		}
 	}()
 
 	pops := []POP{
-		{Server: "https://" + deadAddr, Region: "dead"},
+		{Server: "https://" + brokenLn.Addr().String(), Region: "broken-tls"},
 		{Server: "https://" + liveAddr, Region: "live", SNI: "ztna.example"},
 	}
 	winPOP, winConn, err := racePOPs(context.Background(), pops)
@@ -298,10 +321,15 @@ func TestRacePOPsAndReuseFirstConn(t *testing.T) {
 	if winPOP.Region != "live" || winPOP.SNI != "ztna.example" {
 		t.Fatalf("unexpected winning POP: %+v", winPOP)
 	}
-	serverConn1 := <-accepted
-	defer serverConn1.Close()
+	if sni := <-seenSNI; sni != "ztna.example" {
+		t.Fatalf("first TLS SNI = %q, want ztna.example", sni)
+	}
 
-	dialCtx, cleanup := reuseFirstConn(winConn)
+	tlsDialer := &tls.Dialer{
+		NetDialer: &net.Dialer{Timeout: dialTimeout},
+		Config:    popTLSConfig(winPOP),
+	}
+	dialCtx, cleanup := reuseFirstConn(winConn, tlsDialer.DialContext)
 	defer cleanup()
 
 	c1, err := dialCtx(context.Background(), "tcp", liveAddr)
@@ -320,11 +348,12 @@ func TestRacePOPsAndReuseFirstConn(t *testing.T) {
 	if c2 == winConn {
 		t.Fatalf("expected second dial to open a fresh conn")
 	}
-	serverConn2 := <-accepted
-	_ = serverConn2.Close()
+	if sni := <-seenSNI; sni != "ztna.example" {
+		t.Fatalf("reconnect TLS SNI = %q, want ztna.example", sni)
+	}
 	_ = c2.Close()
 
-	if _, _, err := racePOPs(context.Background(), []POP{{Server: "https://" + deadAddr}}); err == nil {
-		t.Fatal("expected error when all POPs fail")
+	if _, _, err := racePOPs(context.Background(), []POP{{Server: "https://" + brokenLn.Addr().String()}}); err == nil {
+		t.Fatal("expected error when all POPs fail TLS")
 	}
 }

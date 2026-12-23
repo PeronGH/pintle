@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -14,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -29,6 +31,7 @@ type POP struct {
 const (
 	yunshuAppVersion    = "2.3.10.104"
 	yunshuPluginVersion = "2.3.10.104"
+	defaultPOPSNI       = "sp.eagleyun.cn"
 	tokenPollInterval   = time.Second
 	tokenPendingCode    = -102
 )
@@ -375,8 +378,15 @@ func popDialAddr(server string) (string, error) {
 	return net.JoinHostPort(u.Hostname(), port), nil
 }
 
-// racePOPs dials all candidate POPs concurrently and returns the first POP
-// whose TCP handshake succeeds along with that established connection.
+func popTLSConfig(pop POP) *tls.Config {
+	return &tls.Config{
+		InsecureSkipVerify: true,
+		ServerName:         cmp.Or(pop.SNI, defaultPOPSNI),
+	}
+}
+
+// racePOPs dials all candidate POPs concurrently over TLS and returns the
+// first POP whose TLS handshake succeeds along with that connection.
 func racePOPs(ctx context.Context, pops []POP) (POP, net.Conn, error) {
 	raceCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -387,7 +397,7 @@ func racePOPs(ctx context.Context, pops []POP) (POP, net.Conn, error) {
 		err  error
 	}
 	ch := make(chan result, len(pops))
-	dialer := net.Dialer{Timeout: dialTimeout}
+	base := &net.Dialer{Timeout: dialTimeout}
 	for _, p := range pops {
 		go func(pop POP) {
 			addr, err := popDialAddr(pop.Server)
@@ -395,7 +405,8 @@ func racePOPs(ctx context.Context, pops []POP) (POP, net.Conn, error) {
 				ch <- result{pop: pop, err: err}
 				return
 			}
-			conn, err := dialer.DialContext(raceCtx, "tcp", addr)
+			d := tls.Dialer{NetDialer: base, Config: popTLSConfig(pop)}
+			conn, err := d.DialContext(raceCtx, "tcp", addr)
 			ch <- result{pop: pop, conn: conn, err: err}
 		}(p)
 	}
@@ -422,31 +433,20 @@ func racePOPs(ctx context.Context, pops []POP) (POP, net.Conn, error) {
 	return POP{}, nil, errors.Join(errs...)
 }
 
-// reuseFirstConn returns a DialContext that hands out first on the initial
-// dial and falls back to normal TCP dialing on subsequent reconnects.
-func reuseFirstConn(first net.Conn) (dial func(context.Context, string, string) (net.Conn, error), cleanup func()) {
-	var (
-		mu   sync.Mutex
-		conn = first
-	)
-	dialer := net.Dialer{Timeout: dialTimeout}
+// reuseFirstConn returns a dial function that hands out first on the initial
+// dial and delegates subsequent reconnects to fallback.
+func reuseFirstConn(first net.Conn, fallback func(context.Context, string, string) (net.Conn, error)) (dial func(context.Context, string, string) (net.Conn, error), cleanup func()) {
+	var pending atomic.Pointer[net.Conn]
+	pending.Store(&first)
 	dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		mu.Lock()
-		c := conn
-		conn = nil
-		mu.Unlock()
-		if c != nil {
-			return c, nil
+		if c := pending.Swap(nil); c != nil {
+			return *c, nil
 		}
-		return dialer.DialContext(ctx, network, addr)
+		return fallback(ctx, network, addr)
 	}
 	cleanup = func() {
-		mu.Lock()
-		c := conn
-		conn = nil
-		mu.Unlock()
-		if c != nil {
-			_ = c.Close()
+		if c := pending.Swap(nil); c != nil {
+			_ = (*c).Close()
 		}
 	}
 	return dial, cleanup

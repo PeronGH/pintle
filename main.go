@@ -3,6 +3,7 @@ package main
 import (
 	"cmp"
 	"context"
+	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -60,7 +61,7 @@ func newConnectCmd(authPath *string) *cobra.Command {
 
 	cmd.Flags().StringVar(&opts.Line, "line", "", "tunnel line: ia, ga, or pa (required)")
 	cmd.Flags().StringVar(&opts.Listen, "listen", "127.0.0.1:1080", "local mixed SOCKS5 + HTTP proxy address (empty disables)")
-	cmd.Flags().StringVar(&opts.Server, "server", "", "POP server override (defaults to fastest TCP handshake for --line)")
+	cmd.Flags().StringVar(&opts.Server, "server", "", "POP server override (defaults to fastest TLS handshake for --line)")
 	cmd.Flags().StringArrayVar(&opts.Remotes, "remote", nil, "additional direct Chisel TCP remote, e.g. 127.0.0.1:18080:example.com:443 (repeatable)")
 	cmd.Flags().StringVar(&opts.UpstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach the POP")
 	cmd.Flags().BoolVarP(&opts.Verbose, "verbose", "v", false, "enable verbose logging")
@@ -224,25 +225,26 @@ func runConnect(ctx context.Context, opts connectOptions) error {
 	}
 
 	var (
-		pop     POP
-		dialCtx func(context.Context, string, string) (net.Conn, error)
+		pop        POP
+		dialTLSCtx func(context.Context, string, string) (net.Conn, error)
 	)
-	if opts.Server != "" || opts.UpstreamProxy != "" {
+	if opts.Server != "" || opts.UpstreamProxy != "" || len(pops) <= 1 {
 		pop, err = selectPOP(pops, opts.Line, opts.Server)
 		if err != nil {
 			return err
 		}
 	} else {
-		if len(pops) == 0 {
-			return fmt.Errorf("no %s POP servers returned by control plane (specify --server)", opts.Line)
-		}
 		var firstConn net.Conn
 		pop, firstConn, err = racePOPs(ctx, pops)
 		if err != nil {
 			return err
 		}
+		tlsDialer := &tls.Dialer{
+			NetDialer: &net.Dialer{Timeout: dialTimeout},
+			Config:    popTLSConfig(pop),
+		}
 		var closeUnused func()
-		dialCtx, closeUnused = reuseFirstConn(firstConn)
+		dialTLSCtx, closeUnused = reuseFirstConn(firstConn, tlsDialer.DialContext)
 		defer closeUnused()
 	}
 	client, err := chclient.NewClient(&chclient.Config{
@@ -252,7 +254,7 @@ func runConnect(ctx context.Context, opts connectOptions) error {
 		MaxRetryInterval: 30 * time.Second,
 		Proxy:            opts.UpstreamProxy,
 		Remotes:          opts.Remotes,
-		DialContext:      dialCtx,
+		DialTLSContext:   dialTLSCtx,
 		TLS: chclient.TLSConfig{
 			SkipVerify: true,
 			ServerName: pop.SNI,
