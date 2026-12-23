@@ -20,6 +20,7 @@ type loginOptions struct {
 	SourceID      string
 	Timeout       time.Duration
 	NoBrowser     bool
+	Force         bool
 	Out           io.Writer
 }
 

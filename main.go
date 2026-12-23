@@ -83,10 +83,7 @@ Listeners sharing the same <line> and <server> reuse a single tunnel.`,
 }
 
 func newLoginCmd(authPath *string) *cobra.Command {
-	var (
-		opts  loginOptions
-		force bool
-	)
+	var opts loginOptions
 
 	cmd := &cobra.Command{
 		Use:   "login",
@@ -94,7 +91,7 @@ func newLoginCmd(authPath *string) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			opts.Out = cmd.OutOrStdout()
-			return runLogin(cmd.Context(), *authPath, opts, force)
+			return runLogin(cmd.Context(), *authPath, opts)
 		},
 	}
 
@@ -104,37 +101,32 @@ func newLoginCmd(authPath *string) *cobra.Command {
 	cmd.Flags().StringVar(&opts.SourceID, "source-id", "", "identity source ID (auto-selected when unique)")
 	cmd.Flags().DurationVar(&opts.Timeout, "timeout", 5*time.Minute, "maximum wait time for browser SSO completion")
 	cmd.Flags().BoolVar(&opts.NoBrowser, "no-browser", false, "do not attempt to launch a local browser")
-	cmd.Flags().BoolVarP(&force, "force", "f", false, "force a fresh browser SSO login even if existing auth is valid")
+	cmd.Flags().BoolVarP(&opts.Force, "force", "f", false, "force a fresh browser SSO login even if existing auth is valid")
 	return cmd
 }
 
-func runLogin(ctx context.Context, authPath string, opts loginOptions, force bool) error {
-	opts.Out = cmp.Or[io.Writer](opts.Out, os.Stdout)
+func runLogin(ctx context.Context, authPath string, opts loginOptions) error {
 	prev, err := loadAuth(authPath)
 	if errors.Is(err, os.ErrNotExist) {
 		prev = &Auth{}
 	} else if err != nil {
 		return err
 	}
-	opts.ControlServer = cmp.Or(strings.TrimSpace(opts.ControlServer), prev.ControlServer)
-	opts.CorpCode = cmp.Or(strings.TrimSpace(opts.CorpCode), prev.CorpCode)
-	opts.DeviceID = cmp.Or(strings.TrimSpace(opts.DeviceID), prev.DeviceID)
-	opts.SourceID = cmp.Or(strings.TrimSpace(opts.SourceID), prev.SourceID)
+	opts.ControlServer = cmp.Or(opts.ControlServer, prev.ControlServer)
+	opts.CorpCode = cmp.Or(opts.CorpCode, prev.CorpCode)
+	opts.DeviceID = cmp.Or(opts.DeviceID, prev.DeviceID)
+	opts.SourceID = cmp.Or(opts.SourceID, prev.SourceID)
 
-	if !force && strings.TrimSpace(prev.Token) != "" {
-		if prevCC, ok := reusableAuthClient(prev, opts); ok {
-			_, err := prevCC.fetchUserAttr(ctx)
-			if err == nil {
+	if !opts.Force && prev.Token != "" {
+		cc, err := newControlClient(opts.ControlServer, opts.DeviceID, prev.Token)
+		if err != nil {
+			return err
+		}
+		target := Auth{ControlServer: cc.baseURL, CorpCode: opts.CorpCode, SourceID: opts.SourceID, DeviceID: opts.DeviceID, Token: prev.Token}
+		if target == *prev {
+			if _, err := cc.fetchUserAttr(ctx); err == nil {
 				fmt.Fprintf(opts.Out, "Reusing valid auth from %s (%s)\n", authPath, prev.summary())
 				return nil
-			}
-			if !isAuthError(err) {
-				return err
-			}
-			cleared := *prev
-			cleared.Token = ""
-			if err := saveAuth(authPath, &cleared); err != nil {
-				return err
 			}
 		}
 	}
@@ -148,23 +140,6 @@ func runLogin(ctx context.Context, authPath string, opts loginOptions, force boo
 	}
 	fmt.Fprintf(opts.Out, "Saved auth to %s (%s)\n", authPath, auth.summary())
 	return nil
-}
-
-func reusableAuthClient(prev *Auth, opts loginOptions) (*controlClient, bool) {
-	if strings.TrimSpace(opts.CorpCode) != strings.TrimSpace(prev.CorpCode) ||
-		strings.TrimSpace(opts.DeviceID) != strings.TrimSpace(prev.DeviceID) ||
-		strings.TrimSpace(opts.SourceID) != strings.TrimSpace(prev.SourceID) {
-		return nil, false
-	}
-	prevCC, err := prev.controlClient()
-	if err != nil {
-		return nil, false
-	}
-	targetCC, err := newControlClient(opts.ControlServer, opts.DeviceID, "")
-	if err != nil || prevCC.baseURL != targetCC.baseURL {
-		return nil, false
-	}
-	return prevCC, true
 }
 
 func newServersCmd(authPath *string) *cobra.Command {
