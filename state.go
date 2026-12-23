@@ -86,7 +86,7 @@ func saveState(path string, s *State) error {
 }
 
 func (s *State) summary() string {
-	return fmt.Sprintf("corp=%s, device_id=%s, ia=%d POPs, pa=%d POPs, conn_groups=%d",
+	return fmt.Sprintf("corp=%s, device_id=%s, ia/ga=%d POPs, pa=%d POPs, conn_groups=%d",
 		s.CorpCode, s.DeviceID, len(s.IA), len(s.PA), len(s.ConnGroups))
 }
 

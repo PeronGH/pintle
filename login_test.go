@@ -109,6 +109,21 @@ func TestLoginFlowAndStatePersistence(t *testing.T) {
 				},
 			})
 
+		case "/api/agent/v1/configs/ia_ga_config":
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"code": 0,
+				"data": map[string]any{
+					"ga_clusters": []map[string]any{
+						{
+							"priority": 50,
+							"pops": []map[string]string{
+								{"server": "https://ia2.example:2115", "sni": "ztna.example", "region": "asia-sg"},
+							},
+						},
+					},
+				},
+			})
+
 		case "/api/agent/v1/configs/pa_v3":
 			if r.Method != http.MethodPost {
 				t.Errorf("pa_v3 method = %s, want POST", r.Method)
@@ -168,7 +183,8 @@ func TestLoginFlowAndStatePersistence(t *testing.T) {
 	if len(state.ConnGroups) != 1 || state.ConnGroups[0].GroupID != "cgrp_us" || state.ConnGroups[0].Name != "us" {
 		t.Fatalf("unexpected ConnGroups: %+v", state.ConnGroups)
 	}
-	if len(state.IA) != 2 || state.IA[0].Server != "https://ia1.example:2115" {
+	if len(state.IA) != 2 || state.IA[0].Server != "https://ia1.example:2115" ||
+		state.IA[1].Region != "asia-sg" || state.IA[1].SNI != "ztna.example" || state.IA[1].Priority != 50 {
 		t.Fatalf("unexpected IA POPs: %+v", state.IA)
 	}
 	if len(state.PA) != 2 || state.PA[0].Server != "https://pa-high.example:2117" || state.PA[0].SNI != "ztna.example" {

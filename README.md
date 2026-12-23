@@ -16,7 +16,7 @@ go build -o yunshu .
 # List available IA/GA and PA POP servers from ./yunshu-state.json
 ./yunshu servers
 
-# Refresh user attributes and IA/PA POP lists without re-logging in
+# Refresh user attributes and POP lists without re-logging in
 ./yunshu refresh
 
 # Fetch 802.1X (NAC) wired and Wi-Fi connection profiles

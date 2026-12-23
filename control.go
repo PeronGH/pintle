@@ -193,6 +193,63 @@ func (c *controlClient) fetchIAPOPs(ctx context.Context) ([]POP, error) {
 	return pops, nil
 }
 
+func (c *controlClient) fetchIAGAPOPs(ctx context.Context) ([]POP, error) {
+	type gaCluster struct {
+		Priority int `json:"priority"`
+		POPs     []struct {
+			Server string `json:"server"`
+			SNI    string `json:"sni"`
+			Region string `json:"region"`
+		} `json:"pops"`
+	}
+	type config struct {
+		GAClusters []gaCluster `json:"ga_clusters"`
+	}
+	cfg, err := callAPI[config](ctx, c, http.MethodGet, "/api/agent/v1/configs/ia_ga_config", nil)
+	if err != nil {
+		return nil, err
+	}
+	clusters := cfg.GAClusters
+	slices.SortStableFunc(clusters, func(a, b gaCluster) int {
+		return cmp.Compare(b.Priority, a.Priority)
+	})
+	var pops []POP
+	for _, cl := range clusters {
+		for _, p := range cl.POPs {
+			if h := strings.TrimSpace(p.Server); h != "" {
+				pops = append(pops, POP{
+					Server:   h,
+					SNI:      strings.TrimSpace(p.SNI),
+					Region:   strings.TrimSpace(p.Region),
+					Priority: cl.Priority,
+				})
+			}
+		}
+	}
+	return pops, nil
+}
+
+func mergePOPs(base, extra []POP) []POP {
+	out := slices.Clone(base)
+	index := make(map[string]int, len(out))
+	for i, p := range out {
+		index[strings.TrimRight(p.Server, "/")] = i
+	}
+	for _, p := range extra {
+		key := strings.TrimRight(p.Server, "/")
+		if i, ok := index[key]; ok {
+			out[i].SNI = cmp.Or(out[i].SNI, p.SNI)
+			out[i].Region = cmp.Or(out[i].Region, p.Region)
+			out[i].Cluster = cmp.Or(out[i].Cluster, p.Cluster)
+			out[i].Priority = cmp.Or(out[i].Priority, p.Priority)
+			continue
+		}
+		index[key] = len(out)
+		out = append(out, p)
+	}
+	return out
+}
+
 type popCluster struct {
 	Name     string `json:"name"`
 	Priority int    `json:"priority"`
@@ -247,8 +304,15 @@ func (c *controlClient) syncState(ctx context.Context, state *State, errOut io.W
 		}
 	}
 	ia, iaErr := c.fetchIAPOPs(ctx)
-	if iaErr == nil {
+	iaga, iagaErr := c.fetchIAGAPOPs(ctx)
+	switch {
+	case iaErr == nil && iagaErr == nil:
+		state.IA = mergePOPs(ia, iaga)
+	case iaErr == nil:
 		state.IA = ia
+	case iagaErr == nil:
+		state.IA = iaga
+		iaErr = nil
 	}
 	pa, groups, paErr := c.fetchPAConfig(ctx)
 	if paErr == nil {
