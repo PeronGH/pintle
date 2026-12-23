@@ -74,8 +74,32 @@ type apiError struct {
 	message string
 }
 
+var errUnauthorized = errors.New("unauthorized")
+
 func (e *apiError) Error() string {
 	return fmt.Sprintf("%s failed (code=%d): %s", e.path, e.code, e.message)
+}
+
+func (e *apiError) Is(target error) bool {
+	return e != nil && target == errUnauthorized && e.code == http.StatusUnauthorized
+}
+
+type httpError struct {
+	path   string
+	status int
+	body   string
+}
+
+func (e *httpError) Error() string {
+	return fmt.Sprintf("%s: HTTP %d: %s", e.path, e.status, e.body)
+}
+
+func (e *httpError) Is(target error) bool {
+	return e != nil && target == errUnauthorized && e.status == http.StatusUnauthorized
+}
+
+func isAuthError(err error) bool {
+	return errors.Is(err, errUnauthorized)
 }
 
 // callAPI returns the data of a successful control-plane response. POST requests
@@ -117,7 +141,7 @@ func callAPI[T any](ctx context.Context, c *controlClient, method, path string, 
 		return env.Data, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return env.Data, fmt.Errorf("%s: HTTP %d: %s", path, resp.StatusCode, bytes.TrimSpace(raw))
+		return env.Data, &httpError{path: path, status: resp.StatusCode, body: string(bytes.TrimSpace(raw))}
 	}
 	// Failures may carry data of another type, so the code takes precedence over decode errors.
 	decodeErr := json.Unmarshal(raw, &env)

@@ -21,7 +21,7 @@ go build -o yunshu .
 ./yunshu nac
 ```
 
-Re-running `./yunshu login` reuses `control_server`, `corp_code`, `source_id`, and `device_id` from the existing auth file.
+Re-running `./yunshu login` checks the saved session first and exits 0 if it is still valid, making `./yunshu login && ./yunshu listen ...` idempotent. If the auth file is missing, has no token, or the saved token is rejected with 401, it clears the stale token and runs browser SSO while reusing saved `control_server`, `corp_code`, `source_id`, and `device_id`. Pass `--force` (`-f`) to force a fresh login.
 
 Bare ports bind to `127.0.0.1`; omitting `/<remote>` exposes a mixed SOCKS5 + HTTP proxy on the same port:
 
