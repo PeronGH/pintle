@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"text/tabwriter"
 	"time"
 
 	chclient "github.com/jpillora/chisel/client"
@@ -66,7 +67,7 @@ func newRootCmd() *cobra.Command {
 	rootCmd.Flags().StringArrayVar(&remotes, "remote", nil, "additional direct Chisel TCP remote, e.g. 127.0.0.1:18080:example.com:443 (repeatable)")
 	rootCmd.Flags().StringVar(&upstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach the POP")
 
-	rootCmd.AddCommand(newLoginCmd(&statePath), newRefreshCmd(&statePath), newNACCmd(&statePath))
+	rootCmd.AddCommand(newLoginCmd(&statePath), newRefreshCmd(&statePath), newServersCmd(&statePath), newNACCmd(&statePath))
 	return rootCmd
 }
 
@@ -162,6 +163,41 @@ func newRefreshCmd(statePath *string) *cobra.Command {
 			fmt.Fprintf(cmd.OutOrStdout(), "Refreshed %s (corp=%s, device_id=%s, ia=%d POPs, pa=%d POPs, conn_groups=%d)\n",
 				*statePath, next.CorpCode, next.DeviceID, len(next.IA), len(next.PA), len(next.ConnGroups))
 			return nil
+		},
+	}
+}
+
+func newServersCmd(statePath *string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "servers",
+		Short: "List IA and PA POP servers stored in state JSON",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			state, err := loadState(*statePath)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("state file %s not found (run \"yunshu login\" first)", *statePath)
+				}
+				return err
+			}
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
+			fmt.Fprintln(tw, "LINE\tSERVER\tCLUSTER\tREGION")
+			writeRows := func(line string, pops []POP) {
+				for _, p := range pops {
+					cluster := p.Cluster
+					if cluster == "" {
+						cluster = "-"
+					}
+					region := p.Region
+					if region == "" {
+						region = "-"
+					}
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", line, p.Server, cluster, region)
+				}
+			}
+			writeRows("ia", state.IA)
+			writeRows("pa", state.PA)
+			return tw.Flush()
 		},
 	}
 }

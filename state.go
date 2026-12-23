@@ -129,6 +129,9 @@ func (s *State) selectPOP(line, override string) (POP, error) {
 				return p, nil
 			}
 		}
+		if !strings.Contains(override, "://") {
+			override = "https://" + override
+		}
 		return POP{Server: override}, nil
 	}
 	if len(pops) == 0 {

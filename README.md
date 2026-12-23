@@ -13,6 +13,9 @@ go build -o yunshu .
 # Start the local mixed SOCKS5 + HTTP proxy using ./yunshu-state.json
 ./yunshu --line pa
 
+# List available IA and PA POP servers from ./yunshu-state.json
+./yunshu servers
+
 # Refresh user attributes and IA/PA POP lists without re-logging in
 ./yunshu refresh
 
