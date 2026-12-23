@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"os/signal"
 	"strings"
@@ -64,7 +66,7 @@ func newRootCmd() *cobra.Command {
 	rootCmd.Flags().StringArrayVar(&remotes, "remote", nil, "additional direct Chisel TCP remote, e.g. 127.0.0.1:18080:example.com:443 (repeatable)")
 	rootCmd.Flags().StringVar(&upstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach the POP")
 
-	rootCmd.AddCommand(newLoginCmd(&statePath))
+	rootCmd.AddCommand(newLoginCmd(&statePath), newNACCmd(&statePath))
 	return rootCmd
 }
 
@@ -131,6 +133,49 @@ func newLoginCmd(statePath *string) *cobra.Command {
 	cmd.Flags().StringVar(&sourceID, "source-id", "", "identity source ID (auto-selected when unique)")
 	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "maximum wait time for browser SSO completion")
 	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "do not attempt to launch a local browser")
+	return cmd
+}
+
+func newNACCmd(statePath *string) *cobra.Command {
+	var accountVersion string
+
+	cmd := &cobra.Command{
+		Use:   "nac",
+		Short: "Fetch 802.1X (NAC) wired and Wi-Fi connection profiles",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			state, err := loadState(*statePath)
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return fmt.Errorf("state file %s not found (run \"yunshu login\" first)", *statePath)
+				}
+				return err
+			}
+			if strings.TrimSpace(state.Token) == "" {
+				return fmt.Errorf("state file %s has no token (run \"yunshu login\" first)", *statePath)
+			}
+			controlServer, err := normalizeControlServer(state.ControlServer)
+			if err != nil {
+				return err
+			}
+
+			cc := &controlClient{
+				baseURL:  controlServer,
+				deviceID: state.DeviceID,
+				token:    strings.TrimSpace(state.Token),
+				http:     &http.Client{Timeout: 30 * time.Second},
+			}
+			profile, err := cc.fetchNACProfile(cmd.Context(), accountVersion)
+			if err != nil {
+				return err
+			}
+			enc := json.NewEncoder(cmd.OutOrStdout())
+			enc.SetIndent("", "  ")
+			return enc.Encode(profile)
+		},
+	}
+
+	cmd.Flags().StringVar(&accountVersion, "account-version", "", "optional account_version query parameter (e.g. v2)")
 	return cmd
 }
 

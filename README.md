@@ -12,6 +12,9 @@ go build -o yunshu .
 
 # Start the local mixed SOCKS5 + HTTP proxy using ./yunshu-state.json
 ./yunshu --line pa
+
+# Fetch 802.1X (NAC) wired and Wi-Fi connection profiles
+./yunshu nac
 ```
 
 Re-running `./yunshu login` reuses `control_server`, `corp_code`, `device_id`, and any manually pinned POP `fingerprint` values from the existing state file.
