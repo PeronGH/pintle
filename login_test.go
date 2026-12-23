@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -370,4 +372,190 @@ func TestParseListenSpecs(t *testing.T) {
 			t.Errorf("parseListenSpecs(%v) succeeded, want error", tc)
 		}
 	}
+}
+
+func TestIsAuthError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "http 401", err: &httpError{path: "/api", status: http.StatusUnauthorized, body: "expired"}, want: true},
+		{name: "api 401", err: &apiError{path: "/api", code: http.StatusUnauthorized, message: "unauthorized"}, want: true},
+		{name: "joined same-type http 503 then 401", err: errors.Join(&httpError{path: "/a", status: http.StatusServiceUnavailable}, &httpError{path: "/b", status: http.StatusUnauthorized}), want: true},
+		{name: "joined same-type api 500 then 401", err: errors.Join(&apiError{path: "/a", code: 500}, &apiError{path: "/b", code: http.StatusUnauthorized}), want: true},
+		{name: "http 503", err: &httpError{path: "/api", status: http.StatusServiceUnavailable}, want: false},
+		{name: "api -102", err: &apiError{path: "/api", code: -102}, want: false},
+		{name: "generic", err: errors.New("boom"), want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isAuthError(tc.err); got != tc.want {
+				t.Fatalf("isAuthError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoginReuseSession(t *testing.T) {
+	type serverCfg struct {
+		validToken string
+		newToken   string
+		attrMode   string // "", "api401", "http503"
+		hangToken  bool
+	}
+	newServer := func(t *testing.T, cfg serverCfg) (*httptest.Server, *atomic.Int32, *atomic.Int32) {
+		t.Helper()
+		var attrCalls, ssoCalls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch r.URL.Path {
+			case "/api/agent/v1/attributes":
+				attrCalls.Add(1)
+				switch cfg.attrMode {
+				case "http503":
+					http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+					return
+				case "api401":
+					_, _ = io.WriteString(w, `{"code":401,"message":"expired"}`)
+					return
+				}
+				if r.Header.Get("Authorization") != "Bearer "+cfg.validToken {
+					http.Error(w, "token expired", http.StatusUnauthorized)
+					return
+				}
+				_, _ = io.WriteString(w, `{"code":0,"data":{"user_id":"u1"}}`)
+			case "/innerApi/v1/spa/authServer/corpMetadata":
+				ssoCalls.Add(1)
+				_, _ = io.WriteString(w, `{"code":200,"data":{"authUrl":"https://idp.example/sso"}}`)
+			case "/innerApi/v1/spa/authServer/linux/token":
+				if cfg.hangToken {
+					_, _ = io.WriteString(w, `{"code":-102,"detail":"pending"}`)
+					return
+				}
+				_, _ = io.WriteString(w, `{"code":200,"data":"`+cfg.newToken+`"}`)
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		t.Cleanup(srv.Close)
+		return srv, &attrCalls, &ssoCalls
+	}
+
+	t.Run("reuses valid session without SSO", func(t *testing.T) {
+		srv, attrCalls, ssoCalls := newServer(t, serverCfg{validToken: "live-jwt", newToken: "unused"})
+		authPath := filepath.Join(t.TempDir(), defaultAuthFile)
+		seed := &Auth{ControlServer: srv.URL, CorpCode: "acme", DeviceID: "dev-1", SourceID: "src-1", Token: "live-jwt"}
+		if err := saveAuth(authPath, seed); err != nil {
+			t.Fatal(err)
+		}
+		for _, serverFlag := range []string{"", srv.URL + "/"} {
+			var out bytes.Buffer
+			err := runLogin(context.Background(), authPath, loginOptions{ControlServer: serverFlag, Timeout: 5 * time.Second, NoBrowser: true, Out: &out}, false)
+			if err != nil {
+				t.Fatalf("runLogin(server=%q): %v", serverFlag, err)
+			}
+			if !strings.Contains(out.String(), "Reusing valid auth") {
+				t.Fatalf("unexpected output: %q", out.String())
+			}
+		}
+		if attrCalls.Load() != 2 || ssoCalls.Load() != 0 {
+			t.Fatalf("attrCalls=%d ssoCalls=%d, want 2 and 0", attrCalls.Load(), ssoCalls.Load())
+		}
+	})
+
+	t.Run("HTTP 401 clears stale token and re-authenticates reusing metadata", func(t *testing.T) {
+		srv, attrCalls, ssoCalls := newServer(t, serverCfg{validToken: "live-jwt", newToken: "fresh-jwt"})
+		authPath := filepath.Join(t.TempDir(), defaultAuthFile)
+		if err := saveAuth(authPath, &Auth{ControlServer: srv.URL, CorpCode: "acme", DeviceID: "dev-keep", SourceID: "src-keep", Token: "expired-jwt"}); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		if err := runLogin(context.Background(), authPath, loginOptions{Timeout: 5 * time.Second, NoBrowser: true, Out: &out}, false); err != nil {
+			t.Fatalf("runLogin: %v", err)
+		}
+		if attrCalls.Load() != 1 || ssoCalls.Load() != 1 {
+			t.Fatalf("attrCalls=%d ssoCalls=%d, want 1 and 1", attrCalls.Load(), ssoCalls.Load())
+		}
+		saved, err := loadAuth(authPath)
+		if err != nil || saved.Token != "fresh-jwt" || saved.CorpCode != "acme" || saved.DeviceID != "dev-keep" || saved.SourceID != "src-keep" {
+			t.Fatalf("saved auth = %+v, err=%v", saved, err)
+		}
+	})
+
+	t.Run("API 401 clears token on disk even if SSO is canceled", func(t *testing.T) {
+		srv, _, ssoCalls := newServer(t, serverCfg{attrMode: "api401", hangToken: true})
+		authPath := filepath.Join(t.TempDir(), defaultAuthFile)
+		if err := saveAuth(authPath, &Auth{ControlServer: srv.URL, CorpCode: "acme", DeviceID: "dev-keep", SourceID: "src-keep", Token: "expired-jwt"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := runLogin(context.Background(), authPath, loginOptions{Timeout: 50 * time.Millisecond, NoBrowser: true, Out: io.Discard}, false); err == nil {
+			t.Fatal("expected timeout error from SSO")
+		}
+		if ssoCalls.Load() != 1 {
+			t.Fatalf("ssoCalls = %d, want 1", ssoCalls.Load())
+		}
+		saved, err := loadAuth(authPath)
+		if err != nil || saved.Token != "" || saved.ControlServer != srv.URL || saved.CorpCode != "acme" || saved.DeviceID != "dev-keep" || saved.SourceID != "src-keep" {
+			t.Fatalf("expected cleared token with preserved metadata, got %+v err=%v", saved, err)
+		}
+	})
+
+	t.Run("missing auth file or empty token enters login flow directly", func(t *testing.T) {
+		srv, attrCalls, ssoCalls := newServer(t, serverCfg{newToken: "new-jwt"})
+		missingPath := filepath.Join(t.TempDir(), defaultAuthFile)
+		if err := runLogin(context.Background(), missingPath, loginOptions{ControlServer: srv.URL, CorpCode: "acme", Timeout: 5 * time.Second, NoBrowser: true, Out: io.Discard}, false); err != nil {
+			t.Fatalf("missing auth runLogin: %v", err)
+		}
+		emptyPath := filepath.Join(t.TempDir(), defaultAuthFile)
+		if err := saveAuth(emptyPath, &Auth{ControlServer: srv.URL, CorpCode: "acme", DeviceID: "dev-2"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := runLogin(context.Background(), emptyPath, loginOptions{Timeout: 5 * time.Second, NoBrowser: true, Out: io.Discard}, false); err != nil {
+			t.Fatalf("empty token runLogin: %v", err)
+		}
+		if attrCalls.Load() != 0 || ssoCalls.Load() != 2 {
+			t.Fatalf("attrCalls=%d ssoCalls=%d, want 0 and 2", attrCalls.Load(), ssoCalls.Load())
+		}
+	})
+
+	t.Run("non-401 error fails without clearing token or launching SSO", func(t *testing.T) {
+		srv, attrCalls, ssoCalls := newServer(t, serverCfg{attrMode: "http503"})
+		authPath := filepath.Join(t.TempDir(), defaultAuthFile)
+		if err := saveAuth(authPath, &Auth{ControlServer: srv.URL, CorpCode: "acme", DeviceID: "dev-1", Token: "keep-jwt"}); err != nil {
+			t.Fatal(err)
+		}
+		err := runLogin(context.Background(), authPath, loginOptions{Timeout: 5 * time.Second, NoBrowser: true, Out: io.Discard}, false)
+		if err == nil || !strings.Contains(err.Error(), "HTTP 503") {
+			t.Fatalf("expected HTTP 503 error, got %v", err)
+		}
+		if attrCalls.Load() != 1 || ssoCalls.Load() != 0 {
+			t.Fatalf("attrCalls=%d ssoCalls=%d, want 1 and 0", attrCalls.Load(), ssoCalls.Load())
+		}
+		saved, err := loadAuth(authPath)
+		if err != nil || saved.Token != "keep-jwt" {
+			t.Fatalf("expected token preserved on 503, got %+v err=%v", saved, err)
+		}
+	})
+
+	t.Run("force or target flag override skips reuse", func(t *testing.T) {
+		srv, attrCalls, ssoCalls := newServer(t, serverCfg{validToken: "live-jwt", newToken: "forced-jwt"})
+		authPath := filepath.Join(t.TempDir(), defaultAuthFile)
+		if err := saveAuth(authPath, &Auth{ControlServer: srv.URL, CorpCode: "acme", DeviceID: "dev-1", Token: "live-jwt"}); err != nil {
+			t.Fatal(err)
+		}
+		if err := runLogin(context.Background(), authPath, loginOptions{Timeout: 5 * time.Second, NoBrowser: true, Out: io.Discard}, true); err != nil {
+			t.Fatalf("force runLogin: %v", err)
+		}
+		if err := runLogin(context.Background(), authPath, loginOptions{CorpCode: "other", Timeout: 5 * time.Second, NoBrowser: true, Out: io.Discard}, false); err != nil {
+			t.Fatalf("override corp runLogin: %v", err)
+		}
+		if attrCalls.Load() != 0 || ssoCalls.Load() != 2 {
+			t.Fatalf("attrCalls=%d ssoCalls=%d, want 0 and 2", attrCalls.Load(), ssoCalls.Load())
+		}
+		saved, err := loadAuth(authPath)
+		if err != nil || saved.Token != "forced-jwt" || saved.CorpCode != "other" {
+			t.Fatalf("saved auth = %+v, err=%v", saved, err)
+		}
+	})
 }
