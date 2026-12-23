@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -17,12 +18,13 @@ import (
 
 	chclient "github.com/jpillora/chisel/client"
 	"github.com/spf13/cobra"
+	"golang.org/x/sync/errgroup"
 )
 
-const defaultKeepAlive = 10 * time.Second
-
 func main() {
-	if err := newRootCmd().Execute(); err != nil {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := newRootCmd().ExecuteContext(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
@@ -263,7 +265,7 @@ type proxyOptions struct {
 	Verbose       bool
 }
 
-func runProxy(parentCtx context.Context, opts proxyOptions) error {
+func runProxy(ctx context.Context, opts proxyOptions) error {
 	state, err := loadRequiredState(opts.StatePath)
 	if err != nil {
 		return err
@@ -272,80 +274,47 @@ func runProxy(parentCtx context.Context, opts proxyOptions) error {
 	if err != nil {
 		return err
 	}
-
-	remotes := append([]string(nil), opts.Remotes...)
-	var (
-		mixedLn   net.Listener
-		socksAddr string
-	)
-	if opts.Listen != "" {
-		mixedLn, err = net.Listen("tcp", opts.Listen)
-		if err != nil {
-			return fmt.Errorf("listen %s: %w", opts.Listen, err)
-		}
-		defer mixedLn.Close()
-		socksAddr, err = reserveLoopbackAddr()
-		if err != nil {
-			return err
-		}
-		remotes = append(remotes, socksAddr+":socks")
-	}
-
 	client, err := chclient.NewClient(&chclient.Config{
-		Server:        pop.Server,
-		Fingerprint:   pop.Fingerprint,
-		KeepAlive:     defaultKeepAlive,
-		MaxRetryCount: -1,
-		Proxy:         opts.UpstreamProxy,
-		Remotes:       remotes,
+		Server:           pop.Server,
+		Fingerprint:      pop.Fingerprint,
+		KeepAlive:        10 * time.Second,
+		MaxRetryCount:    -1,
+		MaxRetryInterval: 30 * time.Second,
+		Proxy:            opts.UpstreamProxy,
+		Remotes:          opts.Remotes,
 		TLS: chclient.TLSConfig{
 			SkipVerify: true,
 			ServerName: pop.SNI,
 		},
 		Yunshu: &chclient.YunshuConfig{
-			Token:    strings.TrimSpace(state.Token),
+			Token:    state.Token,
 			Line:     opts.Line,
 			UserAttr: state.UserAttr,
 		},
-		Verbose: opts.Verbose,
 	})
 	if err != nil {
 		return err
 	}
 	client.Debug = opts.Verbose
 
-	ctx, stop := signal.NotifyContext(parentCtx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
+	g, ctx := errgroup.WithContext(ctx)
+	if opts.Listen != "" {
+		ln, err := net.Listen("tcp", opts.Listen)
+		if err != nil {
+			return err
+		}
+		logger := log.New(io.Discard, "", 0)
+		if opts.Verbose {
+			logger = log.Default()
+		}
+		log.Printf("mixed proxy listening on %s (SOCKS5 + HTTP)", ln.Addr())
+		g.Go(func() error { return serveMixedProxy(ctx, ln, client.DialContext, logger) })
+	}
 
 	log.Printf("connecting to %s (line=%s)", pop.Server, opts.Line)
 	if err := client.Start(ctx); err != nil {
 		return err
 	}
-
-	errCh := make(chan error, 2)
-	go func() { errCh <- client.Wait() }()
-
-	if mixedLn != nil {
-		mp := newMixedProxy(socksAddr, opts.Verbose)
-		log.Printf("mixed proxy listening on %s (SOCKS5 + HTTP CONNECT)", mixedLn.Addr())
-		go func() { errCh <- mp.serve(ctx, mixedLn) }()
-	}
-
-	err = <-errCh
-	stop()
-	_ = client.Close()
-	if err != nil && ctx.Err() == nil {
-		return err
-	}
-	return nil
-}
-
-func reserveLoopbackAddr() (string, error) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return "", err
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr, nil
+	g.Go(client.Wait)
+	return g.Wait()
 }
