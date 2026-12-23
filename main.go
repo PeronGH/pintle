@@ -125,7 +125,7 @@ func newRefreshCmd(statePath *string) *cobra.Command {
 func newServersCmd(statePath *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "servers",
-		Short: "List IA and PA POP servers stored in state JSON",
+		Short: "List IA/GA and PA POP servers stored in state JSON",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			state, err := loadState(*statePath)
@@ -139,7 +139,7 @@ func newServersCmd(statePath *string) *cobra.Command {
 					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", line, p.Server, cmp.Or(p.Cluster, "-"), cmp.Or(p.Region, "-"))
 				}
 			}
-			writeRows("ia", state.IA)
+			writeRows("ia/ga", state.IA)
 			writeRows("pa", state.PA)
 			return tw.Flush()
 		},
