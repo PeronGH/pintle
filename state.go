@@ -18,12 +18,23 @@ const defaultStateFile = "yunshu-state.json"
 type State struct {
 	ControlServer string          `json:"control_server"`
 	CorpCode      string          `json:"corp_code"`
+	SourceID      string          `json:"source_id,omitempty"`
 	DeviceID      string          `json:"device_id"`
 	Token         string          `json:"token"`
 	UserAttr      json.RawMessage `json:"user_attr,omitempty"`
 	IA            []POP           `json:"ia,omitempty"`
 	PA            []POP           `json:"pa,omitempty"`
+	ConnGroups    []ConnGroup     `json:"conn_groups,omitempty"`
 	UpdatedAt     time.Time       `json:"updated_at"`
+}
+
+// ConnGroup describes a PA backend connector/egress group returned by pa_v3.
+type ConnGroup struct {
+	GroupID string `json:"group_id"`
+	Name    string `json:"name"`
+	Region  string `json:"region,omitempty"`
+	Type    string `json:"type,omitempty"`
+	Usage   int    `json:"usage,omitempty"`
 }
 
 // POP describes a single Yunshu tunnel endpoint returned by the control plane.

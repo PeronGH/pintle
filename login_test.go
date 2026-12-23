@@ -133,6 +133,9 @@ func TestLoginFlowAndStatePersistence(t *testing.T) {
 								},
 							},
 						},
+						"conn_groups": []map[string]any{
+							{"group_id": "cgrp_us", "name": "us", "region": "us", "type": "optional", "usage": 1},
+						},
 					},
 				},
 			})
@@ -161,8 +164,11 @@ func TestLoginFlowAndStatePersistence(t *testing.T) {
 	if !strings.Contains(stdout.String(), "https://idp.example/sso?state=") {
 		t.Fatalf("stdout missing auth URL: %s", stdout.String())
 	}
-	if state.Token != "jwt-test-token" || state.DeviceID != "dev-123" {
+	if state.Token != "jwt-test-token" || state.DeviceID != "dev-123" || state.SourceID != "idsr_1" {
 		t.Fatalf("unexpected state: %+v", state)
+	}
+	if len(state.ConnGroups) != 1 || state.ConnGroups[0].GroupID != "cgrp_us" || state.ConnGroups[0].Name != "us" {
+		t.Fatalf("unexpected ConnGroups: %+v", state.ConnGroups)
 	}
 	if len(state.IA) != 2 || state.IA[0].Server != "https://ia1.example:2115" {
 		t.Fatalf("unexpected IA POPs: %+v", state.IA)
@@ -245,7 +251,7 @@ func TestRefreshState(t *testing.T) {
 			case "/api/agent/v1/attributes":
 				_ = json.NewEncoder(w).Encode(map[string]any{
 					"code": 0,
-					"data": map[string]any{"version": "2"},
+					"data": map[string]any{"version": "2", "iden_source_id": "idsr_backfill"},
 				})
 			case "/api/agent/v1/configs/ia":
 				_ = json.NewEncoder(w).Encode(map[string]any{
@@ -264,6 +270,9 @@ func TestRefreshState(t *testing.T) {
 								"priority": 50,
 								"servers":  []map[string]string{{"host": "https://pa1.example:2117", "sni": "ztna.example"}},
 							}},
+							"conn_groups": []map[string]any{
+								{"group_id": "cgrp_hk", "name": "hk", "region": "hk", "type": "optional", "usage": 1},
+							},
 						},
 					},
 				})
@@ -285,8 +294,11 @@ func TestRefreshState(t *testing.T) {
 		if err != nil {
 			t.Fatalf("refreshState: %v", err)
 		}
-		if next.Token != "saved-jwt" || next.CorpCode != "acme" || next.DeviceID != "dev-1" {
+		if next.Token != "saved-jwt" || next.CorpCode != "acme" || next.DeviceID != "dev-1" || next.SourceID != "idsr_backfill" {
 			t.Fatalf("unexpected identity fields: %+v", next)
+		}
+		if len(next.ConnGroups) != 1 || next.ConnGroups[0].GroupID != "cgrp_hk" {
+			t.Fatalf("unexpected ConnGroups: %+v", next.ConnGroups)
 		}
 		if len(next.IA) != 1 || next.IA[0].Server != "https://ia-new.example:2115" {
 			t.Fatalf("unexpected IA: %+v", next.IA)

@@ -96,6 +96,7 @@ type paV3ConfigData struct {
 				Region string `json:"region"`
 			} `json:"servers"`
 		} `json:"pop_clusters"`
+		ConnGroups []ConnGroup `json:"conn_groups"`
 	} `json:"default_config"`
 }
 
@@ -130,13 +131,14 @@ func runLoginFlow(ctx context.Context, opts loginOptions) (*State, error) {
 		http:     httpClient,
 	}
 
-	meta, err := cc.fetchCorpMetadata(ctx, corpCode, linuxState, opts.SourceID)
+	sourceID := strings.TrimSpace(opts.SourceID)
+	meta, err := cc.fetchCorpMetadata(ctx, corpCode, linuxState, sourceID)
 	if err != nil {
 		return nil, err
 	}
 
 	authURL := meta.AuthURL
-	if opts.SourceID == "" && len(meta.IdenSourceList) > 0 {
+	if sourceID == "" && len(meta.IdenSourceList) > 0 {
 		if len(meta.IdenSourceList) > 1 {
 			var choices []string
 			for _, src := range meta.IdenSourceList {
@@ -144,7 +146,8 @@ func runLoginFlow(ctx context.Context, opts loginOptions) (*State, error) {
 			}
 			return nil, fmt.Errorf("multiple identity sources available; pass --source-id with one of: %s", strings.Join(choices, ", "))
 		}
-		meta2, err := cc.fetchCorpMetadata(ctx, corpCode, linuxState, meta.IdenSourceList[0].SourceID)
+		sourceID = strings.TrimSpace(meta.IdenSourceList[0].SourceID)
+		meta2, err := cc.fetchCorpMetadata(ctx, corpCode, linuxState, sourceID)
 		if err != nil {
 			return nil, err
 		}
@@ -192,6 +195,7 @@ func runLoginFlow(ctx context.Context, opts loginOptions) (*State, error) {
 	state := &State{
 		ControlServer: controlServer,
 		CorpCode:      corpCode,
+		SourceID:      sourceID,
 		DeviceID:      deviceID,
 		Token:         token,
 		UpdatedAt:     time.Now().UTC(),
@@ -201,9 +205,9 @@ func runLoginFlow(ctx context.Context, opts loginOptions) (*State, error) {
 	return state, nil
 }
 
-// syncState fetches user_attr, IA POPs, and PA POPs into state, preserving
-// existing fields on partial failure. It returns the number of sections
-// updated and any errors encountered.
+// syncState fetches user_attr, IA POPs, and PA POPs/conn_groups into state,
+// preserving existing fields on partial failure. It returns the number of
+// sections updated and any errors encountered.
 func (c *controlClient) syncState(ctx context.Context, state *State, errOut io.Writer) (int, error) {
 	if errOut == nil {
 		errOut = os.Stderr
@@ -217,6 +221,11 @@ func (c *controlClient) syncState(ctx context.Context, state *State, errOut io.W
 		errs = append(errs, fmt.Errorf("attributes: %w", err))
 	} else {
 		state.UserAttr = attr
+		if state.SourceID == "" {
+			if id := extractUserAttrSourceID(attr); id != "" {
+				state.SourceID = id
+			}
+		}
 		updated++
 	}
 	if ia, err := c.fetchIAPOPs(ctx); err != nil {
@@ -226,14 +235,25 @@ func (c *controlClient) syncState(ctx context.Context, state *State, errOut io.W
 		state.IA = ia
 		updated++
 	}
-	if pa, err := c.fetchPAPOPs(ctx); err != nil {
-		fmt.Fprintf(errOut, "warning: fetch PA POPs: %v\n", err)
+	if pa, groups, err := c.fetchPAConfig(ctx); err != nil {
+		fmt.Fprintf(errOut, "warning: fetch PA config: %v\n", err)
 		errs = append(errs, fmt.Errorf("pa: %w", err))
 	} else {
 		state.PA = pa
+		state.ConnGroups = groups
 		updated++
 	}
 	return updated, errors.Join(errs...)
+}
+
+func extractUserAttrSourceID(raw json.RawMessage) string {
+	var attr struct {
+		IdenSourceID string `json:"iden_source_id"`
+	}
+	if err := json.Unmarshal(raw, &attr); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(attr.IdenSourceID)
 }
 
 func refreshState(ctx context.Context, prev *State, httpClient *http.Client, errOut io.Writer) (*State, error) {
@@ -400,17 +420,17 @@ func (c *controlClient) fetchIAPOPs(ctx context.Context) ([]POP, error) {
 	return pops, nil
 }
 
-func (c *controlClient) fetchPAPOPs(ctx context.Context) ([]POP, error) {
+func (c *controlClient) fetchPAConfig(ctx context.Context) ([]POP, []ConnGroup, error) {
 	var env agentEnvelope
 	if err := c.doJSON(ctx, http.MethodPost, "/api/agent/v1/configs/pa_v3", nil, []byte("{}"), &env); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if env.Code != 0 {
-		return nil, fmt.Errorf("configs/pa_v3 failed (code=%d): %s", env.Code, env.Message)
+		return nil, nil, fmt.Errorf("configs/pa_v3 failed (code=%d): %s", env.Code, env.Message)
 	}
 	var cfg paV3ConfigData
 	if err := json.Unmarshal(env.Data, &cfg); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	clusters := cfg.DefaultConfig.POPClusters
 	sort.SliceStable(clusters, func(i, j int) bool {
@@ -430,7 +450,7 @@ func (c *controlClient) fetchPAPOPs(ctx context.Context) ([]POP, error) {
 			}
 		}
 	}
-	return pops, nil
+	return pops, cfg.DefaultConfig.ConnGroups, nil
 }
 
 func openBrowser(rawURL string) {

@@ -99,6 +99,9 @@ func newLoginCmd(statePath *string) *cobra.Command {
 				if deviceID == "" {
 					deviceID = prev.DeviceID
 				}
+				if sourceID == "" {
+					sourceID = prev.SourceID
+				}
 			}
 
 			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
@@ -121,8 +124,8 @@ func newLoginCmd(statePath *string) *cobra.Command {
 			if err := saveState(*statePath, state); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Saved state to %s (corp=%s, device_id=%s, ia=%d POPs, pa=%d POPs)\n",
-				*statePath, state.CorpCode, state.DeviceID, len(state.IA), len(state.PA))
+			fmt.Fprintf(cmd.OutOrStdout(), "Saved state to %s (corp=%s, device_id=%s, ia=%d POPs, pa=%d POPs, conn_groups=%d)\n",
+				*statePath, state.CorpCode, state.DeviceID, len(state.IA), len(state.PA), len(state.ConnGroups))
 			return nil
 		},
 	}
@@ -156,8 +159,8 @@ func newRefreshCmd(statePath *string) *cobra.Command {
 			if err := saveState(*statePath, next); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Refreshed %s (corp=%s, device_id=%s, ia=%d POPs, pa=%d POPs)\n",
-				*statePath, next.CorpCode, next.DeviceID, len(next.IA), len(next.PA))
+			fmt.Fprintf(cmd.OutOrStdout(), "Refreshed %s (corp=%s, device_id=%s, ia=%d POPs, pa=%d POPs, conn_groups=%d)\n",
+				*statePath, next.CorpCode, next.DeviceID, len(next.IA), len(next.PA), len(next.ConnGroups))
 			return nil
 		},
 	}
