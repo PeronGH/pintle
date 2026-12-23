@@ -1,6 +1,6 @@
 # AGENTS.md
 
-After changing Go code, run both and fix anything new they report:
+After changing Go code, run both and fix anything they report:
 
 ```bash
 go fmt ./...
