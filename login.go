@@ -21,10 +21,9 @@ type loginOptions struct {
 	Timeout       time.Duration
 	NoBrowser     bool
 	Out           io.Writer
-	ErrOut        io.Writer
 }
 
-func runLoginFlow(ctx context.Context, opts loginOptions) (*State, error) {
+func runLoginFlow(ctx context.Context, opts loginOptions) (*Auth, error) {
 	if opts.CorpCode == "" {
 		return nil, errors.New("corp code is required")
 	}
@@ -71,24 +70,18 @@ func runLoginFlow(ctx context.Context, opts loginOptions) (*State, error) {
 
 	pollCtx, cancel := context.WithTimeout(ctx, opts.Timeout)
 	defer cancel()
-	cc.token, err = cc.pollLinuxToken(pollCtx, linuxState)
+	token, err := cc.pollLinuxToken(pollCtx, linuxState)
 	if err != nil {
 		return nil, err
 	}
 
-	state := &State{
+	return &Auth{
 		ControlServer: cc.baseURL,
 		CorpCode:      opts.CorpCode,
 		SourceID:      opts.SourceID,
 		DeviceID:      opts.DeviceID,
-		Token:         cc.token,
-		UpdatedAt:     time.Now().UTC(),
-	}
-	// The token is worth saving even if nothing else could be fetched.
-	if err := cc.syncState(ctx, state, opts.ErrOut); err != nil {
-		fmt.Fprintln(opts.ErrOut, "warning:", err)
-	}
-	return state, nil
+		Token:         token,
+	}, nil
 }
 
 func openBrowser(rawURL string) {

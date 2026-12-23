@@ -29,8 +29,8 @@ go.work.sum
 # env file
 .env
 
-# Local credentials/state
-yunshu-state.json
+# Local credentials
+yunshu-auth.json
 
 # Editor/IDE
 # .idea/

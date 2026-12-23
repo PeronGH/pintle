@@ -12,8 +12,18 @@ import (
 	"net/url"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 )
+
+// POP describes a single Yunshu tunnel endpoint returned by the control plane.
+type POP struct {
+	Server   string
+	SNI      string
+	Region   string
+	Cluster  string
+	Priority int
+}
 
 const (
 	yunshuAppVersion    = "2.3.10.104"
@@ -260,16 +270,36 @@ type popCluster struct {
 	} `json:"servers"`
 }
 
-func (c *controlClient) fetchPAConfig(ctx context.Context) ([]POP, []ConnGroup, error) {
+func (c *controlClient) fetchIAAndGAPOPs(ctx context.Context) ([]POP, error) {
+	var (
+		ia, iaga       []POP
+		iaErr, iagaErr error
+		wg             sync.WaitGroup
+	)
+	wg.Go(func() { ia, iaErr = c.fetchIAPOPs(ctx) })
+	wg.Go(func() { iaga, iagaErr = c.fetchIAGAPOPs(ctx) })
+	wg.Wait()
+	switch {
+	case iaErr == nil && iagaErr == nil:
+		return mergePOPs(ia, iaga), nil
+	case iaErr == nil:
+		return ia, nil
+	case iagaErr == nil:
+		return iaga, nil
+	default:
+		return nil, errors.Join(iaErr, iagaErr)
+	}
+}
+
+func (c *controlClient) fetchPAPOPs(ctx context.Context) ([]POP, error) {
 	type config struct {
 		DefaultConfig struct {
 			POPClusters []popCluster `json:"pop_clusters"`
-			ConnGroups  []ConnGroup  `json:"conn_groups"`
 		} `json:"default_config"`
 	}
 	cfg, err := callAPI[config](ctx, c, http.MethodPost, "/api/agent/v1/configs/pa_v3", nil)
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	clusters := cfg.DefaultConfig.POPClusters
 	slices.SortStableFunc(clusters, func(a, b popCluster) int {
@@ -289,65 +319,39 @@ func (c *controlClient) fetchPAConfig(ctx context.Context) ([]POP, []ConnGroup, 
 			}
 		}
 	}
-	return pops, cfg.DefaultConfig.ConnGroups, nil
+	return pops, nil
 }
 
-// syncState fetches the user attributes and POP lists into state. Sections that
-// fail keep their previous value and are reported to errOut; it returns an error
-// only if every section fails.
-func (c *controlClient) syncState(ctx context.Context, state *State, errOut io.Writer) error {
-	attr, attrErr := c.fetchUserAttr(ctx)
-	if attrErr == nil {
-		state.UserAttr = attr
-		if state.SourceID == "" {
-			state.SourceID = userAttrSourceID(attr)
+func (c *controlClient) fetchPOPs(ctx context.Context, line string) ([]POP, error) {
+	switch line {
+	case "ia", "ga":
+		return c.fetchIAAndGAPOPs(ctx)
+	case "pa":
+		return c.fetchPAPOPs(ctx)
+	default:
+		return nil, fmt.Errorf("unsupported line %q (expected ia, ga, or pa)", line)
+	}
+}
+
+func selectPOP(pops []POP, line, override string) (POP, error) {
+	override = strings.TrimSpace(override)
+	if override != "" {
+		norm := strings.TrimRight(override, "/")
+		for _, p := range pops {
+			if strings.TrimRight(p.Server, "/") == norm {
+				return p, nil
+			}
+			if u, err := url.Parse(p.Server); err == nil && u.Host == norm {
+				return p, nil
+			}
 		}
-	}
-	ia, iaErr := c.fetchIAPOPs(ctx)
-	iaga, iagaErr := c.fetchIAGAPOPs(ctx)
-	switch {
-	case iaErr == nil && iagaErr == nil:
-		state.IA = mergePOPs(ia, iaga)
-	case iaErr == nil:
-		state.IA = ia
-	case iagaErr == nil:
-		state.IA = iaga
-		iaErr = nil
-	}
-	pa, groups, paErr := c.fetchPAConfig(ctx)
-	if paErr == nil {
-		state.PA, state.ConnGroups = pa, groups
-	}
-
-	if attrErr != nil && iaErr != nil && paErr != nil {
-		return errors.Join(attrErr, iaErr, paErr)
-	}
-	for _, err := range []error{attrErr, iaErr, paErr} {
-		if err != nil {
-			fmt.Fprintln(errOut, "warning:", err)
+		if !strings.Contains(override, "://") {
+			override = "https://" + override
 		}
+		return POP{Server: override}, nil
 	}
-	return nil
-}
-
-func userAttrSourceID(raw json.RawMessage) string {
-	var attr struct {
-		IdenSourceID string `json:"iden_source_id"`
+	if len(pops) == 0 {
+		return POP{}, fmt.Errorf("no %s POP servers returned by control plane (specify --server)", line)
 	}
-	_ = json.Unmarshal(raw, &attr)
-	return strings.TrimSpace(attr.IdenSourceID)
-}
-
-func refreshState(ctx context.Context, prev *State, errOut io.Writer) (*State, error) {
-	cc, err := newControlClient(prev.ControlServer, prev.DeviceID, prev.Token)
-	if err != nil {
-		return nil, err
-	}
-	next := *prev
-	if err := cc.syncState(ctx, &next, errOut); err != nil {
-		return nil, err
-	}
-	next.preserveFingerprints(prev)
-	next.UpdatedAt = time.Now().UTC()
-	return &next, nil
+	return pops[0], nil
 }

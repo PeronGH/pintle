@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-func TestLoginFlowAndStatePersistence(t *testing.T) {
+func TestLoginFlowAndControlFetch(t *testing.T) {
 	var (
 		metaCalls  atomic.Int32
 		tokenCalls atomic.Int32
@@ -148,9 +148,6 @@ func TestLoginFlowAndStatePersistence(t *testing.T) {
 								},
 							},
 						},
-						"conn_groups": []map[string]any{
-							{"group_id": "cgrp_us", "name": "us", "region": "us", "type": "optional", "usage": 1},
-						},
 					},
 				},
 			})
@@ -161,78 +158,80 @@ func TestLoginFlowAndStatePersistence(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	var stdout, stderr bytes.Buffer
-	state, err := runLoginFlow(context.Background(), loginOptions{
+	var stdout bytes.Buffer
+	auth, err := runLoginFlow(context.Background(), loginOptions{
 		ControlServer: srv.URL,
 		CorpCode:      "acme",
 		DeviceID:      "dev-123",
 		Timeout:       5 * time.Second,
 		NoBrowser:     true,
 		Out:           &stdout,
-		ErrOut:        &stderr,
 	})
 	if err != nil {
-		t.Fatalf("runLoginFlow: %v (stderr: %s)", err, stderr.String())
+		t.Fatalf("runLoginFlow: %v", err)
 	}
 	if !strings.Contains(stdout.String(), "https://idp.example/sso?state=") {
 		t.Fatalf("stdout missing auth URL: %s", stdout.String())
 	}
-	if state.Token != "jwt-test-token" || state.DeviceID != "dev-123" || state.SourceID != "idsr_1" {
-		t.Fatalf("unexpected state: %+v", state)
-	}
-	if len(state.ConnGroups) != 1 || state.ConnGroups[0].GroupID != "cgrp_us" || state.ConnGroups[0].Name != "us" {
-		t.Fatalf("unexpected ConnGroups: %+v", state.ConnGroups)
-	}
-	if len(state.IA) != 2 || state.IA[0].Server != "https://ia1.example:2115" ||
-		state.IA[1].Region != "asia-sg" || state.IA[1].SNI != "ztna.example" || state.IA[1].Priority != 50 {
-		t.Fatalf("unexpected IA POPs: %+v", state.IA)
-	}
-	if len(state.PA) != 2 || state.PA[0].Server != "https://pa-high.example:2117" || state.PA[0].SNI != "ztna.example" {
-		t.Fatalf("unexpected PA POPs (priority sort): %+v", state.PA)
+	if auth.Token != "jwt-test-token" || auth.DeviceID != "dev-123" || auth.SourceID != "idsr_1" {
+		t.Fatalf("unexpected auth: %+v", auth)
 	}
 
-	prev := &State{
-		PA: []POP{{Server: "https://pa-high.example:2117", Fingerprint: "pinned-fp="}},
-	}
-	state.preserveFingerprints(prev)
-
-	path := filepath.Join(t.TempDir(), defaultStateFile)
-	if err := saveState(path, state); err != nil {
-		t.Fatalf("saveState: %v", err)
+	path := filepath.Join(t.TempDir(), defaultAuthFile)
+	if err := saveAuth(path, auth); err != nil {
+		t.Fatalf("saveAuth: %v", err)
 	}
 	info, err := os.Stat(path)
 	if err != nil {
 		t.Fatalf("stat: %v", err)
 	}
 	if perm := info.Mode().Perm(); perm != 0o600 {
-		t.Fatalf("state file perm = %o, want 600", perm)
+		t.Fatalf("auth file perm = %o, want 600", perm)
 	}
-	loaded, err := loadState(path)
+	loaded, err := loadAuth(path)
 	if err != nil {
-		t.Fatalf("loadState: %v", err)
+		t.Fatalf("loadAuth: %v", err)
 	}
-	pop, err := loaded.selectPOP("pa", "")
+	cc, err := loaded.controlClient()
 	if err != nil {
-		t.Fatalf("selectPOP pa: %v", err)
+		t.Fatalf("controlClient: %v", err)
 	}
-	if pop.Server != "https://pa-high.example:2117" || pop.Fingerprint != "pinned-fp=" || pop.SNI != "ztna.example" {
-		t.Fatalf("selectPOP pa = %+v", pop)
+
+	attr, err := cc.fetchUserAttr(context.Background())
+	if err != nil || !strings.Contains(string(attr), `"user_id":"emp_1"`) {
+		t.Fatalf("fetchUserAttr = %s, err=%v", string(attr), err)
 	}
-	popByHost, err := loaded.selectPOP("pa", "pa-high.example:2117")
-	if err != nil || popByHost.Fingerprint != "pinned-fp=" {
+	iaPOPs, err := cc.fetchPOPs(context.Background(), "ga")
+	if err != nil {
+		t.Fatalf("fetchPOPs ga: %v", err)
+	}
+	if len(iaPOPs) != 2 || iaPOPs[0].Server != "https://ia1.example:2115" ||
+		iaPOPs[1].Region != "asia-sg" || iaPOPs[1].SNI != "ztna.example" || iaPOPs[1].Priority != 50 {
+		t.Fatalf("unexpected IA/GA POPs: %+v", iaPOPs)
+	}
+	paPOPs, err := cc.fetchPOPs(context.Background(), "pa")
+	if err != nil {
+		t.Fatalf("fetchPOPs pa: %v", err)
+	}
+	if len(paPOPs) != 2 || paPOPs[0].Server != "https://pa-high.example:2117" || paPOPs[0].SNI != "ztna.example" {
+		t.Fatalf("unexpected PA POPs (priority sort): %+v", paPOPs)
+	}
+
+	pop, err := selectPOP(paPOPs, "pa", "")
+	if err != nil || pop.Server != "https://pa-high.example:2117" || pop.SNI != "ztna.example" {
+		t.Fatalf("selectPOP pa = %+v, err=%v", pop, err)
+	}
+	popByHost, err := selectPOP(paPOPs, "pa", "pa-high.example:2117")
+	if err != nil || popByHost.SNI != "ztna.example" {
 		t.Fatalf("selectPOP override by host = %+v, err=%v", popByHost, err)
 	}
-	customPop, err := loaded.selectPOP("ia", "https://custom.example:2115")
+	customPop, err := selectPOP(iaPOPs, "ia", "https://custom.example:2115")
 	if err != nil || customPop.Server != "https://custom.example:2115" {
 		t.Fatalf("selectPOP custom = %+v, err=%v", customPop, err)
 	}
-	barePop, err := loaded.selectPOP("pa", "198.51.100.10:2117")
+	barePop, err := selectPOP(paPOPs, "pa", "198.51.100.10:2117")
 	if err != nil || barePop.Server != "https://198.51.100.10:2117" {
 		t.Fatalf("selectPOP bare host:port = %+v, err=%v", barePop, err)
-	}
-	gaPop, err := loaded.selectPOP("ga", "")
-	if err != nil || gaPop.Server != "https://ia1.example:2115" {
-		t.Fatalf("selectPOP ga = %+v, err=%v", gaPop, err)
 	}
 }
 
@@ -259,89 +258,4 @@ func TestLoginMultipleSourcesRequiresFlag(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "--source-id") || !strings.Contains(err.Error(), "src_a") {
 		t.Fatalf("expected --source-id guidance error, got %v", err)
 	}
-}
-
-func TestRefreshState(t *testing.T) {
-	t.Run("updates attr and POPs while preserving pinned fingerprint", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Header.Get("Authorization") != "Bearer saved-jwt" {
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			switch r.URL.Path {
-			case "/api/agent/v1/attributes":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"code": 0,
-					"data": map[string]any{"version": "2", "iden_source_id": "idsr_backfill"},
-				})
-			case "/api/agent/v1/configs/ia":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"code": 0,
-					"data": map[string]any{
-						"l1_proxy_servers": []map[string]string{{"host": "https://ia-new.example:2115"}},
-					},
-				})
-			case "/api/agent/v1/configs/pa_v3":
-				_ = json.NewEncoder(w).Encode(map[string]any{
-					"code": 0,
-					"data": map[string]any{
-						"default_config": map[string]any{
-							"pop_clusters": []map[string]any{{
-								"name":     "C1",
-								"priority": 50,
-								"servers":  []map[string]string{{"host": "https://pa1.example:2117", "sni": "ztna.example"}},
-							}},
-							"conn_groups": []map[string]any{
-								{"group_id": "cgrp_hk", "name": "hk", "region": "hk", "type": "optional", "usage": 1},
-							},
-						},
-					},
-				})
-			default:
-				http.NotFound(w, r)
-			}
-		}))
-		defer srv.Close()
-
-		prev := &State{
-			ControlServer: srv.URL,
-			CorpCode:      "acme",
-			DeviceID:      "dev-1",
-			Token:         "saved-jwt",
-			PA:            []POP{{Server: "https://pa1.example:2117", Fingerprint: "keep-fp="}},
-		}
-		var stderr bytes.Buffer
-		next, err := refreshState(context.Background(), prev, &stderr)
-		if err != nil {
-			t.Fatalf("refreshState: %v", err)
-		}
-		if next.Token != "saved-jwt" || next.CorpCode != "acme" || next.DeviceID != "dev-1" || next.SourceID != "idsr_backfill" {
-			t.Fatalf("unexpected identity fields: %+v", next)
-		}
-		if len(next.ConnGroups) != 1 || next.ConnGroups[0].GroupID != "cgrp_hk" {
-			t.Fatalf("unexpected ConnGroups: %+v", next.ConnGroups)
-		}
-		if len(next.IA) != 1 || next.IA[0].Server != "https://ia-new.example:2115" {
-			t.Fatalf("unexpected IA: %+v", next.IA)
-		}
-		if len(next.PA) != 1 || next.PA[0].Fingerprint != "keep-fp=" {
-			t.Fatalf("expected preserved PA fingerprint, got %+v", next.PA)
-		}
-		if !strings.Contains(string(next.UserAttr), `"version":"2"`) {
-			t.Fatalf("unexpected UserAttr: %s", string(next.UserAttr))
-		}
-	})
-
-	t.Run("fails without overwriting when all endpoints return 401", func(t *testing.T) {
-		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-		}))
-		defer srv.Close()
-
-		prev := &State{ControlServer: srv.URL, DeviceID: "dev-1", Token: "revoked-jwt"}
-		var stderr bytes.Buffer
-		if _, err := refreshState(context.Background(), prev, &stderr); err == nil {
-			t.Fatal("expected error on 401")
-		}
-	})
 }
