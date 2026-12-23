@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 )
 
@@ -420,23 +419,4 @@ func racePOPs(ctx context.Context, pops []POP) (POP, net.Conn, error) {
 		return res.pop, res.conn, nil
 	}
 	return POP{}, nil, errors.Join(errs...)
-}
-
-// reuseFirstConn returns a dial function that hands out first on the initial
-// dial and delegates subsequent reconnects to fallback.
-func reuseFirstConn(first net.Conn, fallback func(context.Context, string, string) (net.Conn, error)) (dial func(context.Context, string, string) (net.Conn, error), cleanup func()) {
-	var pending atomic.Pointer[net.Conn]
-	pending.Store(&first)
-	dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
-		if c := pending.Swap(nil); c != nil {
-			return *c, nil
-		}
-		return fallback(ctx, network, addr)
-	}
-	cleanup = func() {
-		if c := pending.Swap(nil); c != nil {
-			_ = (*c).Close()
-		}
-	}
-	return dial, cleanup
 }

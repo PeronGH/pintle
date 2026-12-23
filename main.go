@@ -3,7 +3,6 @@ package main
 import (
 	"cmp"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -333,11 +332,9 @@ func runListen(ctx context.Context, opts listenOptions) error {
 	}
 
 	type tunnelGroup struct {
-		key         tunnelKey
-		specs       []listenSpec
-		pop         POP
-		client      *chclient.Client
-		closeUnused func()
+		key    tunnelKey
+		specs  []listenSpec
+		client *chclient.Client
 	}
 	var (
 		groups   []*tunnelGroup
@@ -390,71 +387,50 @@ func runListen(ctx context.Context, opts listenOptions) error {
 		return err
 	}
 
-	defer func() {
-		for _, grp := range groups {
-			if grp.closeUnused != nil {
-				grp.closeUnused()
+	for _, grp := range groups {
+		pops, fetchPOPs := iaPOPs, cc.fetchIAAndGAPOPs
+		if grp.key.line == "pa" {
+			pops, fetchPOPs = paPOPs, cc.fetchPAPOPs
+		}
+		pop, err := selectPOP(pops, grp.key.line, grp.key.server)
+		if err != nil {
+			return err
+		}
+		var dialTLS dialFunc
+		if grp.key.server == "" && opts.UpstreamProxy == "" {
+			// Chisel calls this for every (re)connect, so each one races the latest POPs.
+			dialTLS = func(ctx context.Context, _, _ string) (net.Conn, error) {
+				if latest, err := fetchPOPs(ctx); err == nil && len(latest) > 0 {
+					pops = latest
+				}
+				pop, conn, err := racePOPs(ctx, pops)
+				if err == nil {
+					log.Printf("%s: connecting via %s", grp.key.line, pop.Server)
+				}
+				return conn, err
 			}
 		}
-	}()
-
-	setupGroup, setupCtx := errgroup.WithContext(ctx)
-	for _, grp := range groups {
-		setupGroup.Go(func() error {
-			pops := iaPOPs
-			if grp.key.line == "pa" {
-				pops = paPOPs
-			}
-			var (
-				pop        POP
-				dialTLSCtx func(context.Context, string, string) (net.Conn, error)
-				err        error
-			)
-			if grp.key.server != "" || opts.UpstreamProxy != "" || len(pops) <= 1 {
-				pop, err = selectPOP(pops, grp.key.line, grp.key.server)
-				if err != nil {
-					return err
-				}
-			} else {
-				var firstConn net.Conn
-				pop, firstConn, err = racePOPs(setupCtx, pops)
-				if err != nil {
-					return err
-				}
-				tlsDialer := &tls.Dialer{
-					NetDialer: &net.Dialer{Timeout: dialTimeout},
-					Config:    popTLSConfig(pop),
-				}
-				dialTLSCtx, grp.closeUnused = reuseFirstConn(firstConn, tlsDialer.DialContext)
-			}
-			client, err := chclient.NewClient(&chclient.Config{
-				Server:           pop.Server,
-				KeepAlive:        10 * time.Second,
-				MaxRetryCount:    -1,
-				MaxRetryInterval: 30 * time.Second,
-				Proxy:            opts.UpstreamProxy,
-				DialTLSContext:   dialTLSCtx,
-				TLS: chclient.TLSConfig{
-					SkipVerify: true,
-					ServerName: pop.SNI,
-				},
-				Yunshu: &chclient.YunshuConfig{
-					Token:    auth.Token,
-					Line:     grp.key.line,
-					UserAttr: userAttr,
-				},
-			})
-			if err != nil {
-				return err
-			}
-			client.Debug = opts.Verbose
-			grp.pop = pop
-			grp.client = client
-			return nil
+		grp.client, err = chclient.NewClient(&chclient.Config{
+			Server:           pop.Server,
+			KeepAlive:        10 * time.Second,
+			MaxRetryCount:    -1,
+			MaxRetryInterval: 30 * time.Second,
+			Proxy:            opts.UpstreamProxy,
+			DialTLSContext:   dialTLS,
+			TLS: chclient.TLSConfig{
+				SkipVerify: true,
+				ServerName: pop.SNI,
+			},
+			Yunshu: &chclient.YunshuConfig{
+				Token:    auth.Token,
+				Line:     grp.key.line,
+				UserAttr: userAttr,
+			},
 		})
-	}
-	if err := setupGroup.Wait(); err != nil {
-		return err
+		if err != nil {
+			return err
+		}
+		grp.client.Debug = opts.Verbose
 	}
 
 	type boundListener struct {
@@ -484,10 +460,10 @@ func runListen(ctx context.Context, opts listenOptions) error {
 	g, ctx := errgroup.WithContext(ctx)
 	for _, b := range bound {
 		if b.spec.Remote == "" {
-			log.Printf("listening on %s -> %s (%s, SOCKS5+HTTP)", b.ln.Addr(), b.grp.pop.Server, b.grp.key.line)
+			log.Printf("listening on %s (%s, SOCKS5+HTTP)", b.ln.Addr(), b.grp.key.line)
 			g.Go(func() error { return serveMixedProxy(ctx, b.ln, b.grp.client.DialContext, logger) })
 		} else {
-			log.Printf("listening on %s -> %s via %s (%s)", b.ln.Addr(), b.spec.Remote, b.grp.pop.Server, b.grp.key.line)
+			log.Printf("listening on %s -> %s (%s)", b.ln.Addr(), b.spec.Remote, b.grp.key.line)
 			g.Go(func() error { return serveTCPForward(ctx, b.ln, b.grp.client.DialContext, b.spec.Remote, logger) })
 		}
 	}

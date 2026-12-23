@@ -262,7 +262,7 @@ func TestLoginMultipleSourcesRequiresFlag(t *testing.T) {
 	}
 }
 
-func TestRacePOPsAndReuseFirstConn(t *testing.T) {
+func TestRacePOPs(t *testing.T) {
 	// A TCP listener that immediately drops connections simulates a node whose
 	// TCP port is open but TLS is broken.
 	brokenLn, err := net.Listen("tcp", "127.0.0.1:0")
@@ -318,40 +318,13 @@ func TestRacePOPsAndReuseFirstConn(t *testing.T) {
 	if err != nil {
 		t.Fatalf("racePOPs: %v", err)
 	}
+	defer winConn.Close()
 	if winPOP.Region != "live" || winPOP.SNI != "ztna.example" {
 		t.Fatalf("unexpected winning POP: %+v", winPOP)
 	}
 	if sni := <-seenSNI; sni != "ztna.example" {
-		t.Fatalf("first TLS SNI = %q, want ztna.example", sni)
+		t.Fatalf("TLS SNI = %q, want ztna.example", sni)
 	}
-
-	tlsDialer := &tls.Dialer{
-		NetDialer: &net.Dialer{Timeout: dialTimeout},
-		Config:    popTLSConfig(winPOP),
-	}
-	dialCtx, cleanup := reuseFirstConn(winConn, tlsDialer.DialContext)
-	defer cleanup()
-
-	c1, err := dialCtx(context.Background(), "tcp", liveAddr)
-	if err != nil {
-		t.Fatalf("first dial: %v", err)
-	}
-	if c1 != winConn {
-		t.Fatalf("expected first dial to reuse winning conn")
-	}
-	_ = c1.Close()
-
-	c2, err := dialCtx(context.Background(), "tcp", liveAddr)
-	if err != nil {
-		t.Fatalf("second dial: %v", err)
-	}
-	if c2 == winConn {
-		t.Fatalf("expected second dial to open a fresh conn")
-	}
-	if sni := <-seenSNI; sni != "ztna.example" {
-		t.Fatalf("reconnect TLS SNI = %q, want ztna.example", sni)
-	}
-	_ = c2.Close()
 
 	if _, _, err := racePOPs(context.Background(), []POP{{Server: "https://" + brokenLn.Addr().String()}}); err == nil {
 		t.Fatal("expected error when all POPs fail TLS")
