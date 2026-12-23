@@ -196,24 +196,75 @@ func runLoginFlow(ctx context.Context, opts loginOptions) (*State, error) {
 		Token:         token,
 		UpdatedAt:     time.Now().UTC(),
 	}
-
-	if attr, err := cc.fetchUserAttr(ctx); err != nil {
-		fmt.Fprintf(errOut, "warning: fetch user attributes: %v\n", err)
-	} else {
-		state.UserAttr = attr
-	}
-	if ia, err := cc.fetchIAPOPs(ctx); err != nil {
-		fmt.Fprintf(errOut, "warning: fetch IA POPs: %v\n", err)
-	} else {
-		state.IA = ia
-	}
-	if pa, err := cc.fetchPAPOPs(ctx); err != nil {
-		fmt.Fprintf(errOut, "warning: fetch PA POPs: %v\n", err)
-	} else {
-		state.PA = pa
-	}
+	_, _ = cc.syncState(ctx, state, errOut)
 
 	return state, nil
+}
+
+// syncState fetches user_attr, IA POPs, and PA POPs into state, preserving
+// existing fields on partial failure. It returns the number of sections
+// updated and any errors encountered.
+func (c *controlClient) syncState(ctx context.Context, state *State, errOut io.Writer) (int, error) {
+	if errOut == nil {
+		errOut = os.Stderr
+	}
+	var (
+		updated int
+		errs    []error
+	)
+	if attr, err := c.fetchUserAttr(ctx); err != nil {
+		fmt.Fprintf(errOut, "warning: fetch user attributes: %v\n", err)
+		errs = append(errs, fmt.Errorf("attributes: %w", err))
+	} else {
+		state.UserAttr = attr
+		updated++
+	}
+	if ia, err := c.fetchIAPOPs(ctx); err != nil {
+		fmt.Fprintf(errOut, "warning: fetch IA POPs: %v\n", err)
+		errs = append(errs, fmt.Errorf("ia: %w", err))
+	} else {
+		state.IA = ia
+		updated++
+	}
+	if pa, err := c.fetchPAPOPs(ctx); err != nil {
+		fmt.Fprintf(errOut, "warning: fetch PA POPs: %v\n", err)
+		errs = append(errs, fmt.Errorf("pa: %w", err))
+	} else {
+		state.PA = pa
+		updated++
+	}
+	return updated, errors.Join(errs...)
+}
+
+func refreshState(ctx context.Context, prev *State, httpClient *http.Client, errOut io.Writer) (*State, error) {
+	controlServer, err := normalizeControlServer(prev.ControlServer)
+	if err != nil {
+		return nil, err
+	}
+	token := strings.TrimSpace(prev.Token)
+	if token == "" {
+		return nil, errors.New("state has no token (run \"yunshu login\" first)")
+	}
+	if httpClient == nil {
+		httpClient = &http.Client{Timeout: 30 * time.Second}
+	}
+	cc := &controlClient{
+		baseURL:  controlServer,
+		deviceID: prev.DeviceID,
+		token:    token,
+		http:     httpClient,
+	}
+
+	next := *prev
+	next.ControlServer = controlServer
+	next.Token = token
+	updated, syncErr := cc.syncState(ctx, &next, errOut)
+	if updated == 0 {
+		return nil, syncErr
+	}
+	next.preserveFingerprints(prev)
+	next.UpdatedAt = time.Now().UTC()
+	return &next, nil
 }
 
 func (c *controlClient) doJSON(ctx context.Context, method, path string, query url.Values, body []byte, dst any) error {

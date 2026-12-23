@@ -66,7 +66,7 @@ func newRootCmd() *cobra.Command {
 	rootCmd.Flags().StringArrayVar(&remotes, "remote", nil, "additional direct Chisel TCP remote, e.g. 127.0.0.1:18080:example.com:443 (repeatable)")
 	rootCmd.Flags().StringVar(&upstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach the POP")
 
-	rootCmd.AddCommand(newLoginCmd(&statePath), newNACCmd(&statePath))
+	rootCmd.AddCommand(newLoginCmd(&statePath), newRefreshCmd(&statePath), newNACCmd(&statePath))
 	return rootCmd
 }
 
@@ -136,6 +136,33 @@ func newLoginCmd(statePath *string) *cobra.Command {
 	return cmd
 }
 
+func newRefreshCmd(statePath *string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "refresh",
+		Short: "Refresh user attributes and POP lists using the saved token",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			prev, err := loadRequiredState(*statePath)
+			if err != nil {
+				return err
+			}
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
+			defer stop()
+
+			next, err := refreshState(ctx, prev, nil, cmd.ErrOrStderr())
+			if err != nil {
+				return err
+			}
+			if err := saveState(*statePath, next); err != nil {
+				return err
+			}
+			fmt.Fprintf(cmd.OutOrStdout(), "Refreshed %s (corp=%s, device_id=%s, ia=%d POPs, pa=%d POPs)\n",
+				*statePath, next.CorpCode, next.DeviceID, len(next.IA), len(next.PA))
+			return nil
+		},
+	}
+}
+
 func newNACCmd(statePath *string) *cobra.Command {
 	var accountVersion string
 
@@ -144,15 +171,9 @@ func newNACCmd(statePath *string) *cobra.Command {
 		Short: "Fetch 802.1X (NAC) wired and Wi-Fi connection profiles",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			state, err := loadState(*statePath)
+			state, err := loadRequiredState(*statePath)
 			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return fmt.Errorf("state file %s not found (run \"yunshu login\" first)", *statePath)
-				}
 				return err
-			}
-			if strings.TrimSpace(state.Token) == "" {
-				return fmt.Errorf("state file %s has no token (run \"yunshu login\" first)", *statePath)
 			}
 			controlServer, err := normalizeControlServer(state.ControlServer)
 			if err != nil {
@@ -179,6 +200,20 @@ func newNACCmd(statePath *string) *cobra.Command {
 	return cmd
 }
 
+func loadRequiredState(path string) (*State, error) {
+	state, err := loadState(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, fmt.Errorf("state file %s not found (run \"yunshu login\" first)", path)
+		}
+		return nil, err
+	}
+	if strings.TrimSpace(state.Token) == "" {
+		return nil, fmt.Errorf("state file %s has no token (run \"yunshu login\" first)", path)
+	}
+	return state, nil
+}
+
 type proxyOptions struct {
 	StatePath     string
 	Listen        string
@@ -190,15 +225,9 @@ type proxyOptions struct {
 }
 
 func runProxy(parentCtx context.Context, opts proxyOptions) error {
-	state, err := loadState(opts.StatePath)
+	state, err := loadRequiredState(opts.StatePath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("state file %s not found (run \"yunshu login\" first)", opts.StatePath)
-		}
 		return err
-	}
-	if strings.TrimSpace(state.Token) == "" {
-		return fmt.Errorf("state file %s has no token (run \"yunshu login\" first)", opts.StatePath)
 	}
 	pop, err := state.selectPOP(opts.Line, opts.Server)
 	if err != nil {

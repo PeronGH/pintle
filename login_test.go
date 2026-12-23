@@ -233,3 +233,82 @@ func TestLoginMultipleSourcesRequiresFlag(t *testing.T) {
 		t.Fatalf("expected --source-id guidance error, got %v", err)
 	}
 }
+
+func TestRefreshState(t *testing.T) {
+	t.Run("updates attr and POPs while preserving pinned fingerprint", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Authorization") != "Bearer saved-jwt" {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			switch r.URL.Path {
+			case "/api/agent/v1/attributes":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{"version": "2"},
+				})
+			case "/api/agent/v1/configs/ia":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"l1_proxy_servers": []map[string]string{{"host": "https://ia-new.example:2115"}},
+					},
+				})
+			case "/api/agent/v1/configs/pa_v3":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"code": 0,
+					"data": map[string]any{
+						"default_config": map[string]any{
+							"pop_clusters": []map[string]any{{
+								"name":     "C1",
+								"priority": 50,
+								"servers":  []map[string]string{{"host": "https://pa1.example:2117", "sni": "ztna.example"}},
+							}},
+						},
+					},
+				})
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		prev := &State{
+			ControlServer: srv.URL,
+			CorpCode:      "acme",
+			DeviceID:      "dev-1",
+			Token:         "saved-jwt",
+			PA:            []POP{{Server: "https://pa1.example:2117", Fingerprint: "keep-fp="}},
+		}
+		var stderr bytes.Buffer
+		next, err := refreshState(context.Background(), prev, srv.Client(), &stderr)
+		if err != nil {
+			t.Fatalf("refreshState: %v", err)
+		}
+		if next.Token != "saved-jwt" || next.CorpCode != "acme" || next.DeviceID != "dev-1" {
+			t.Fatalf("unexpected identity fields: %+v", next)
+		}
+		if len(next.IA) != 1 || next.IA[0].Server != "https://ia-new.example:2115" {
+			t.Fatalf("unexpected IA: %+v", next.IA)
+		}
+		if len(next.PA) != 1 || next.PA[0].Fingerprint != "keep-fp=" {
+			t.Fatalf("expected preserved PA fingerprint, got %+v", next.PA)
+		}
+		if !strings.Contains(string(next.UserAttr), `"version":"2"`) {
+			t.Fatalf("unexpected UserAttr: %s", string(next.UserAttr))
+		}
+	})
+
+	t.Run("fails without overwriting when all endpoints return 401", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+		}))
+		defer srv.Close()
+
+		prev := &State{ControlServer: srv.URL, DeviceID: "dev-1", Token: "revoked-jwt"}
+		var stderr bytes.Buffer
+		if _, err := refreshState(context.Background(), prev, srv.Client(), &stderr); err == nil {
+			t.Fatal("expected error on 401")
+		}
+	})
+}

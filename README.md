@@ -13,6 +13,9 @@ go build -o yunshu .
 # Start the local mixed SOCKS5 + HTTP proxy using ./yunshu-state.json
 ./yunshu --line pa
 
+# Refresh user attributes and IA/PA POP lists without re-logging in
+./yunshu refresh
+
 # Fetch 802.1X (NAC) wired and Wi-Fi connection profiles
 ./yunshu nac
 ```
