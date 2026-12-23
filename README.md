@@ -23,6 +23,8 @@ go build -o yunshu .
 
 Re-running `./yunshu login` reuses `control_server`, `corp_code`, `source_id`, and `device_id` from the existing auth file.
 
+`./yunshu listen` automatically starts browser SSO login and saves `./yunshu-auth.json` if no auth file exists, the token is empty, or the saved token is rejected with HTTP 401 (reusing saved metadata, or accepting `--server`/`--corp`/`--source-id` flags or interactive terminal prompts on first run).
+
 Bare ports bind to `127.0.0.1`; omitting `/<remote>` exposes a mixed SOCKS5 + HTTP proxy on the same port:
 
 ```bash

@@ -5,6 +5,8 @@ import (
 	"context"
 	"crypto/tls"
 	"encoding/json"
+	"errors"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -370,4 +372,259 @@ func TestParseListenSpecs(t *testing.T) {
 			t.Errorf("parseListenSpecs(%v) succeeded, want error", tc)
 		}
 	}
+}
+
+func TestIsAuthError(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{name: "http 401", err: &httpError{path: "/api", status: http.StatusUnauthorized, body: "expired"}, want: true},
+		{name: "api 401", err: &apiError{path: "/api", code: http.StatusUnauthorized, message: "unauthorized"}, want: true},
+		{name: "joined 401", err: errors.Join(errors.New("other"), &httpError{path: "/api", status: http.StatusUnauthorized}), want: true},
+		{name: "joined same-type http 503 then 401", err: errors.Join(&httpError{path: "/ia", status: http.StatusServiceUnavailable}, &httpError{path: "/ia_ga", status: http.StatusUnauthorized}), want: true},
+		{name: "joined same-type api 500 then 401", err: errors.Join(&apiError{path: "/ia", code: 500}, &apiError{path: "/ia_ga", code: http.StatusUnauthorized}), want: true},
+		{name: "http 503", err: &httpError{path: "/api", status: http.StatusServiceUnavailable}, want: false},
+		{name: "api -102", err: &apiError{path: "/api", code: -102}, want: false},
+		{name: "generic", err: errors.New("boom"), want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isAuthError(tc.err); got != tc.want {
+				t.Fatalf("isAuthError(%v) = %v, want %v", tc.err, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLoginFlowInteractivePrompts(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/innerApi/v1/spa/authServer/corpMetadata":
+			if sid := r.URL.Query().Get("source_id"); sid == "" {
+				_, _ = io.WriteString(w, `{"code":200,"data":{"idenSourceList":[{"source_id":"src_a","auth_name":"Google"},{"source_id":"src_b","auth_name":"Okta"}]}}`)
+				return
+			} else {
+				_, _ = io.WriteString(w, `{"code":200,"data":{"authUrl":"https://idp.example/sso?source=`+sid+`"}}`)
+			}
+		case "/innerApi/v1/spa/authServer/linux/token":
+			_, _ = io.WriteString(w, `{"code":200,"data":"prompt-jwt"}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	t.Run("prompts for server, corp, and identity source index", func(t *testing.T) {
+		var out bytes.Buffer
+		auth, err := runLoginFlow(context.Background(), loginOptions{
+			NoBrowser: true,
+			Out:       &out,
+			Prompt:    newLinePrompter(strings.NewReader(srv.URL+"\nacme\n2\n"), &out),
+		})
+		if err != nil {
+			t.Fatalf("runLoginFlow: %v", err)
+		}
+		if auth.ControlServer != srv.URL || auth.CorpCode != "acme" || auth.SourceID != "src_b" || auth.Token != "prompt-jwt" {
+			t.Fatalf("unexpected auth: %+v", auth)
+		}
+		if !strings.Contains(out.String(), "2) src_b (Okta)") {
+			t.Fatalf("missing numbered source list in output: %s", out.String())
+		}
+	})
+
+	t.Run("accepts direct source_id and rejects invalid selection", func(t *testing.T) {
+		var out bytes.Buffer
+		auth, err := runLoginFlow(context.Background(), loginOptions{
+			ControlServer: srv.URL,
+			CorpCode:      "acme",
+			NoBrowser:     true,
+			Out:           &out,
+			Prompt:        newLinePrompter(strings.NewReader("src_a\n"), &out),
+		})
+		if err != nil || auth.SourceID != "src_a" {
+			t.Fatalf("got auth=%+v err=%v", auth, err)
+		}
+
+		if _, err := runLoginFlow(context.Background(), loginOptions{
+			ControlServer: srv.URL,
+			CorpCode:      "acme",
+			NoBrowser:     true,
+			Out:           &out,
+			Prompt:        newLinePrompter(strings.NewReader("99\n"), &out),
+		}); err == nil || !strings.Contains(err.Error(), "invalid identity source selection") {
+			t.Fatalf("expected invalid selection error, got %v", err)
+		}
+	})
+
+	t.Run("line prompter respects context cancellation", func(t *testing.T) {
+		pr, pw := io.Pipe()
+		defer pr.Close()
+		defer pw.Close()
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var out bytes.Buffer
+		if _, err := newLinePrompter(pr, &out)(ctx, "Server: "); !errors.Is(err, context.Canceled) {
+			t.Fatalf("got err=%v, want context.Canceled", err)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("expected no prompt output on canceled ctx, got %q", out.String())
+		}
+		if _, err := newLinePrompter(strings.NewReader("already-ready\n"), &out)(ctx, "Server: "); !errors.Is(err, context.Canceled) {
+			t.Fatalf("buffered canceled prompt got err=%v, want context.Canceled", err)
+		}
+	})
+}
+
+func startAutoLoginControlServer(t *testing.T, validToken string, popURL string, fail503 bool) (*httptest.Server, *atomic.Int32) {
+	t.Helper()
+	var loginCalls atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/innerApi/v1/spa/authServer/corpMetadata":
+			loginCalls.Add(1)
+			_, _ = io.WriteString(w, `{"code":200,"data":{"authUrl":"https://idp.example/sso"}}`)
+		case "/innerApi/v1/spa/authServer/linux/token":
+			_, _ = io.WriteString(w, `{"code":200,"data":"`+validToken+`"}`)
+		case "/api/agent/v1/attributes", "/api/agent/v1/configs/ia", "/api/agent/v1/configs/ia_ga_config":
+			if fail503 && r.URL.Path == "/api/agent/v1/attributes" {
+				http.Error(w, "service unavailable", http.StatusServiceUnavailable)
+				return
+			}
+			if r.Header.Get("Authorization") != "Bearer "+validToken {
+				http.Error(w, "token expired", http.StatusUnauthorized)
+				return
+			}
+			switch r.URL.Path {
+			case "/api/agent/v1/attributes":
+				_, _ = io.WriteString(w, `{"code":0,"data":{"user_id":"u1"}}`)
+			case "/api/agent/v1/configs/ia":
+				_, _ = io.WriteString(w, `{"code":0,"data":{"l1_proxy_servers":[{"host":"`+popURL+`"}]}}`)
+			default:
+				_, _ = io.WriteString(w, `{"code":0,"data":{}}`)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &loginCalls
+}
+
+func freeTestAddr(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := ln.Addr().String()
+	_ = ln.Close()
+	return addr
+}
+
+func waitForListener(t *testing.T, addr string) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		if c, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
+			_ = c.Close()
+			return
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	t.Fatalf("listener %s did not come up in time", addr)
+}
+
+func TestListenAutoLogin(t *testing.T) {
+	dummyPOP := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "not a chisel server", http.StatusBadRequest)
+	}))
+	defer dummyPOP.Close()
+
+	cases := []struct {
+		name      string
+		token     string
+		initial   *Auth
+		useFlags  bool
+		promptIn  func(serverURL string) string
+		wantDevID string
+		wantSrcID string
+	}{
+		{name: "missing auth via flags", token: "fresh-jwt-1", useFlags: true},
+		{name: "missing auth via interactive prompt", token: "fresh-jwt-prompt", promptIn: func(u string) string { return u + "\nacme\n" }},
+		{name: "empty token reuses saved metadata", token: "fresh-jwt-2", initial: &Auth{CorpCode: "acme", DeviceID: "dev-keep", SourceID: "src-keep"}, wantDevID: "dev-keep", wantSrcID: "src-keep"},
+		{name: "expired token (HTTP 401) re-logs in once", token: "fresh-jwt-3", initial: &Auth{CorpCode: "acme", DeviceID: "dev-keep", Token: "expired-jwt"}, wantDevID: "dev-keep"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrlSrv, loginCalls := startAutoLoginControlServer(t, tc.token, dummyPOP.URL, false)
+			authPath := filepath.Join(t.TempDir(), defaultAuthFile)
+			if tc.initial != nil {
+				seed := *tc.initial
+				seed.ControlServer = ctrlSrv.URL
+				if err := saveAuth(authPath, &seed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out bytes.Buffer
+			loginOpts := loginOptions{NoBrowser: true, Out: &out}
+			if tc.useFlags {
+				loginOpts.ControlServer = ctrlSrv.URL
+				loginOpts.CorpCode = "acme"
+			}
+			if tc.promptIn != nil {
+				loginOpts.Prompt = newLinePrompter(strings.NewReader(tc.promptIn(ctrlSrv.URL)), &out)
+			}
+			listenAddr := freeTestAddr(t)
+			ctx, cancel := context.WithCancel(context.Background())
+			done := make(chan error, 1)
+			go func() {
+				done <- runListen(ctx, listenOptions{
+					AuthPath: authPath,
+					Specs:    []listenSpec{{Listen: listenAddr, Line: "ia"}},
+					Login:    loginOpts,
+				})
+			}()
+			waitForListener(t, listenAddr)
+			cancel()
+			if err := <-done; err != nil {
+				t.Fatalf("runListen: %v", err)
+			}
+			if loginCalls.Load() != 1 {
+				t.Fatalf("loginCalls = %d, want 1", loginCalls.Load())
+			}
+			saved, err := loadAuth(authPath)
+			if err != nil || saved.Token != tc.token || saved.CorpCode != "acme" {
+				t.Fatalf("saved auth = %+v, err=%v", saved, err)
+			}
+			if tc.wantDevID != "" && saved.DeviceID != tc.wantDevID {
+				t.Fatalf("DeviceID = %q, want %q", saved.DeviceID, tc.wantDevID)
+			}
+			if tc.wantSrcID != "" && saved.SourceID != tc.wantSrcID {
+				t.Fatalf("SourceID = %q, want %q", saved.SourceID, tc.wantSrcID)
+			}
+		})
+	}
+
+	t.Run("non-auth HTTP 503 does not trigger login", func(t *testing.T) {
+		ctrlSrv, loginCalls := startAutoLoginControlServer(t, "valid-jwt", dummyPOP.URL, true)
+		authPath := filepath.Join(t.TempDir(), defaultAuthFile)
+		if err := saveAuth(authPath, &Auth{ControlServer: ctrlSrv.URL, CorpCode: "acme", DeviceID: "dev-1", Token: "valid-jwt"}); err != nil {
+			t.Fatal(err)
+		}
+		err := runListen(context.Background(), listenOptions{
+			AuthPath: authPath,
+			Specs:    []listenSpec{{Listen: freeTestAddr(t), Line: "ia"}},
+			Login:    loginOptions{NoBrowser: true, Out: io.Discard},
+		})
+		if err == nil || !strings.Contains(err.Error(), "HTTP 503") {
+			t.Fatalf("expected HTTP 503 error, got %v", err)
+		}
+		if loginCalls.Load() != 0 {
+			t.Fatalf("expected 0 login calls on 503, got %d", loginCalls.Load())
+		}
+	})
 }

@@ -73,11 +73,21 @@ Listeners sharing the same <line> and <server> reuse a single tunnel.`,
 			}
 			opts.AuthPath = *authPath
 			opts.Specs = specs
+			opts.Login.Out = cmd.OutOrStdout()
+			if opts.Login.Prompt == nil && isInteractive(cmd.InOrStdin()) {
+				opts.Login.Prompt = newLinePrompter(cmd.InOrStdin(), cmd.OutOrStdout())
+			}
 			return runListen(cmd.Context(), opts)
 		},
 	}
 
 	cmd.Flags().StringVar(&opts.UpstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach POPs")
+	cmd.Flags().StringVar(&opts.Login.ControlServer, "server", "", "control-plane URL for auto-login when not authenticated")
+	cmd.Flags().StringVar(&opts.Login.CorpCode, "corp", "", "enterprise corp code for auto-login when not authenticated")
+	cmd.Flags().StringVar(&opts.Login.DeviceID, "device-id", "", "device ID UUID for auto-login (reuses existing auth or generates one)")
+	cmd.Flags().StringVar(&opts.Login.SourceID, "source-id", "", "identity source ID for auto-login (auto-selected when unique)")
+	cmd.Flags().DurationVar(&opts.Login.Timeout, "login-timeout", defaultLoginTimeout, "maximum wait time for browser SSO completion during auto-login")
+	cmd.Flags().BoolVar(&opts.Login.NoBrowser, "no-browser", false, "do not attempt to launch a local browser during auto-login")
 	cmd.Flags().BoolVarP(&opts.Verbose, "verbose", "v", false, "enable verbose logging")
 	return cmd
 }
@@ -92,25 +102,13 @@ func newLoginCmd(authPath *string) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			prev, err := loadAuth(*authPath)
 			if errors.Is(err, os.ErrNotExist) {
-				prev = &Auth{}
+				prev = nil
 			} else if err != nil {
 				return err
 			}
-			opts.ControlServer = cmp.Or(opts.ControlServer, prev.ControlServer)
-			opts.CorpCode = cmp.Or(opts.CorpCode, prev.CorpCode)
-			opts.DeviceID = cmp.Or(opts.DeviceID, prev.DeviceID)
-			opts.SourceID = cmp.Or(opts.SourceID, prev.SourceID)
 			opts.Out = cmd.OutOrStdout()
-
-			auth, err := runLoginFlow(cmd.Context(), opts)
-			if err != nil {
-				return err
-			}
-			if err := saveAuth(*authPath, auth); err != nil {
-				return err
-			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Saved auth to %s (%s)\n", *authPath, auth.summary())
-			return nil
+			_, err = loginAndSave(cmd.Context(), *authPath, prev, opts)
+			return err
 		},
 	}
 
@@ -118,7 +116,7 @@ func newLoginCmd(authPath *string) *cobra.Command {
 	cmd.Flags().StringVar(&opts.CorpCode, "corp", "", "enterprise corp code")
 	cmd.Flags().StringVar(&opts.DeviceID, "device-id", "", "device ID UUID (reuses existing auth or generates one)")
 	cmd.Flags().StringVar(&opts.SourceID, "source-id", "", "identity source ID (auto-selected when unique)")
-	cmd.Flags().DurationVar(&opts.Timeout, "timeout", 5*time.Minute, "maximum wait time for browser SSO completion")
+	cmd.Flags().DurationVar(&opts.Timeout, "timeout", defaultLoginTimeout, "maximum wait time for browser SSO completion")
 	cmd.Flags().BoolVar(&opts.NoBrowser, "no-browser", false, "do not attempt to launch a local browser")
 	return cmd
 }
@@ -209,6 +207,7 @@ type listenOptions struct {
 	AuthPath      string
 	Specs         []listenSpec
 	UpstreamProxy string
+	Login         loginOptions
 	Verbose       bool
 }
 
@@ -322,15 +321,6 @@ func parseListenAddr(raw string) (string, error) {
 }
 
 func runListen(ctx context.Context, opts listenOptions) error {
-	auth, err := loadAuth(opts.AuthPath)
-	if err != nil {
-		return err
-	}
-	cc, err := auth.controlClient()
-	if err != nil {
-		return err
-	}
-
 	type tunnelGroup struct {
 		key    tunnelKey
 		specs  []listenSpec
@@ -358,32 +348,38 @@ func runListen(ctx context.Context, opts listenOptions) error {
 		grp.specs = append(grp.specs, s)
 	}
 
-	var (
-		userAttr json.RawMessage
-		iaPOPs   []POP
-		paPOPs   []POP
-	)
-	fetchGroup, fetchCtx := errgroup.WithContext(ctx)
-	fetchGroup.Go(func() error {
-		var err error
-		userAttr, err = cc.fetchUserAttr(fetchCtx)
+	auth, err := loadAuth(opts.AuthPath)
+	if errors.Is(err, os.ErrNotExist) {
+		auth, err = &Auth{}, nil
+	}
+	if err != nil {
 		return err
-	})
-	if needIAGA {
-		fetchGroup.Go(func() error {
-			var err error
-			iaPOPs, err = cc.fetchIAAndGAPOPs(fetchCtx)
-			return err
-		})
 	}
-	if needPA {
-		fetchGroup.Go(func() error {
-			var err error
-			paPOPs, err = cc.fetchPAPOPs(fetchCtx)
+	loggedIn := false
+	if strings.TrimSpace(auth.Token) == "" {
+		log.Printf("not logged in (%s); starting login flow", opts.AuthPath)
+		if auth, err = loginAndSave(ctx, opts.AuthPath, auth, opts.Login); err != nil {
 			return err
-		})
+		}
+		loggedIn = true
 	}
-	if err := fetchGroup.Wait(); err != nil {
+
+	cc, err := auth.controlClient()
+	if err != nil {
+		return err
+	}
+	userAttr, iaPOPs, paPOPs, err := fetchListenConfig(ctx, cc, needIAGA, needPA)
+	if err != nil && !loggedIn && isAuthError(err) {
+		log.Printf("authentication failed (%v); starting login flow", err)
+		if auth, err = loginAndSave(ctx, opts.AuthPath, auth, opts.Login); err != nil {
+			return err
+		}
+		if cc, err = auth.controlClient(); err != nil {
+			return err
+		}
+		userAttr, iaPOPs, paPOPs, err = fetchListenConfig(ctx, cc, needIAGA, needPA)
+	}
+	if err != nil {
 		return err
 	}
 
@@ -477,4 +473,47 @@ func runListen(ctx context.Context, opts listenOptions) error {
 		g.Go(grp.client.Wait)
 	}
 	return g.Wait()
+}
+
+func loginAndSave(ctx context.Context, authPath string, prev *Auth, opts loginOptions) (*Auth, error) {
+	if prev != nil {
+		opts.ControlServer = cmp.Or(opts.ControlServer, prev.ControlServer)
+		opts.CorpCode = cmp.Or(opts.CorpCode, prev.CorpCode)
+		opts.DeviceID = cmp.Or(opts.DeviceID, prev.DeviceID)
+		opts.SourceID = cmp.Or(opts.SourceID, prev.SourceID)
+	}
+	auth, err := runLoginFlow(ctx, opts)
+	if err != nil {
+		return nil, err
+	}
+	if err := saveAuth(authPath, auth); err != nil {
+		return nil, err
+	}
+	fmt.Fprintf(cmp.Or[io.Writer](opts.Out, os.Stdout), "Saved auth to %s (%s)\n", authPath, auth.summary())
+	return auth, nil
+}
+
+func fetchListenConfig(ctx context.Context, cc *controlClient, needIAGA, needPA bool) (userAttr json.RawMessage, iaPOPs, paPOPs []POP, err error) {
+	g, fetchCtx := errgroup.WithContext(ctx)
+	g.Go(func() error {
+		var err error
+		userAttr, err = cc.fetchUserAttr(fetchCtx)
+		return err
+	})
+	if needIAGA {
+		g.Go(func() error {
+			var err error
+			iaPOPs, err = cc.fetchIAAndGAPOPs(fetchCtx)
+			return err
+		})
+	}
+	if needPA {
+		g.Go(func() error {
+			var err error
+			paPOPs, err = cc.fetchPAPOPs(fetchCtx)
+			return err
+		})
+	}
+	err = g.Wait()
+	return userAttr, iaPOPs, paPOPs, err
 }
