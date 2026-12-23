@@ -47,7 +47,7 @@ func newRootCmd() *cobra.Command {
 	rootCmd.PersistentFlags().BoolVarP(&opts.Verbose, "verbose", "v", false, "enable verbose logging")
 
 	rootCmd.Flags().StringVar(&opts.Listen, "listen", "127.0.0.1:1080", "local mixed SOCKS5 + HTTP proxy address (empty disables)")
-	rootCmd.Flags().StringVar(&opts.Line, "line", "ia", "tunnel line: ia or pa")
+	rootCmd.Flags().StringVar(&opts.Line, "line", "ia", "tunnel line: ia, ga, or pa")
 	rootCmd.Flags().StringVar(&opts.Server, "server", "", "POP server override (defaults to first POP for --line in state)")
 	rootCmd.Flags().StringArrayVar(&opts.Remotes, "remote", nil, "additional direct Chisel TCP remote, e.g. 127.0.0.1:18080:example.com:443 (repeatable)")
 	rootCmd.Flags().StringVar(&opts.UpstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach the POP")

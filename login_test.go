@@ -214,6 +214,10 @@ func TestLoginFlowAndStatePersistence(t *testing.T) {
 	if err != nil || barePop.Server != "https://198.51.100.10:2117" {
 		t.Fatalf("selectPOP bare host:port = %+v, err=%v", barePop, err)
 	}
+	gaPop, err := loaded.selectPOP("ga", "")
+	if err != nil || gaPop.Server != "https://ia1.example:2115" {
+		t.Fatalf("selectPOP ga = %+v, err=%v", gaPop, err)
+	}
 }
 
 func TestLoginMultipleSourcesRequiresFlag(t *testing.T) {

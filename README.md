@@ -10,7 +10,7 @@ go build -o yunshu .
 # Authenticate via browser SSO and write ./yunshu-state.json (mode 0600)
 ./yunshu login --server https://ztna.example.com:8443 --corp acme
 
-# Start the local mixed SOCKS5 + HTTP proxy using ./yunshu-state.json
+# Start the local mixed SOCKS5 + HTTP proxy using ./yunshu-state.json (--line ia, ga, or pa)
 ./yunshu --line pa
 
 # List available IA and PA POP servers from ./yunshu-state.json

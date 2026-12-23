@@ -92,12 +92,12 @@ func (s *State) summary() string {
 
 func (s *State) popsForLine(line string) ([]POP, error) {
 	switch line {
-	case "ia":
+	case "ia", "ga":
 		return s.IA, nil
 	case "pa":
 		return s.PA, nil
 	default:
-		return nil, fmt.Errorf("unsupported line %q (expected ia or pa)", line)
+		return nil, fmt.Errorf("unsupported line %q (expected ia, ga, or pa)", line)
 	}
 }
 
