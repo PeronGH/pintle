@@ -60,7 +60,7 @@ func newConnectCmd(authPath *string) *cobra.Command {
 
 	cmd.Flags().StringVar(&opts.Line, "line", "", "tunnel line: ia, ga, or pa (required)")
 	cmd.Flags().StringVar(&opts.Listen, "listen", "127.0.0.1:1080", "local mixed SOCKS5 + HTTP proxy address (empty disables)")
-	cmd.Flags().StringVar(&opts.Server, "server", "", "POP server override (defaults to first POP for --line)")
+	cmd.Flags().StringVar(&opts.Server, "server", "", "POP server override (defaults to fastest TCP handshake for --line)")
 	cmd.Flags().StringArrayVar(&opts.Remotes, "remote", nil, "additional direct Chisel TCP remote, e.g. 127.0.0.1:18080:example.com:443 (repeatable)")
 	cmd.Flags().StringVar(&opts.UpstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach the POP")
 	cmd.Flags().BoolVarP(&opts.Verbose, "verbose", "v", false, "enable verbose logging")
@@ -223,9 +223,27 @@ func runConnect(ctx context.Context, opts connectOptions) error {
 		return err
 	}
 
-	pop, err := selectPOP(pops, opts.Line, opts.Server)
-	if err != nil {
-		return err
+	var (
+		pop     POP
+		dialCtx func(context.Context, string, string) (net.Conn, error)
+	)
+	if opts.Server != "" || opts.UpstreamProxy != "" {
+		pop, err = selectPOP(pops, opts.Line, opts.Server)
+		if err != nil {
+			return err
+		}
+	} else {
+		if len(pops) == 0 {
+			return fmt.Errorf("no %s POP servers returned by control plane (specify --server)", opts.Line)
+		}
+		var firstConn net.Conn
+		pop, firstConn, err = racePOPs(ctx, pops)
+		if err != nil {
+			return err
+		}
+		var closeUnused func()
+		dialCtx, closeUnused = reuseFirstConn(firstConn)
+		defer closeUnused()
 	}
 	client, err := chclient.NewClient(&chclient.Config{
 		Server:           pop.Server,
@@ -234,6 +252,7 @@ func runConnect(ctx context.Context, opts connectOptions) error {
 		MaxRetryInterval: 30 * time.Second,
 		Proxy:            opts.UpstreamProxy,
 		Remotes:          opts.Remotes,
+		DialContext:      dialCtx,
 		TLS: chclient.TLSConfig{
 			SkipVerify: true,
 			ServerName: pop.SNI,

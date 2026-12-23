@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"slices"
@@ -354,4 +355,99 @@ func selectPOP(pops []POP, line, override string) (POP, error) {
 		return POP{}, fmt.Errorf("no %s POP servers returned by control plane (specify --server)", line)
 	}
 	return pops[0], nil
+}
+
+func popDialAddr(server string) (string, error) {
+	if !strings.Contains(server, "://") {
+		server = "https://" + server
+	}
+	u, err := url.Parse(server)
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("invalid POP server %q", server)
+	}
+	if u.Port() != "" {
+		return u.Host, nil
+	}
+	port := "443"
+	if u.Scheme == "http" || u.Scheme == "ws" {
+		port = "80"
+	}
+	return net.JoinHostPort(u.Hostname(), port), nil
+}
+
+// racePOPs dials all candidate POPs concurrently and returns the first POP
+// whose TCP handshake succeeds along with that established connection.
+func racePOPs(ctx context.Context, pops []POP) (POP, net.Conn, error) {
+	raceCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	type result struct {
+		pop  POP
+		conn net.Conn
+		err  error
+	}
+	ch := make(chan result, len(pops))
+	dialer := net.Dialer{Timeout: dialTimeout}
+	for _, p := range pops {
+		go func(pop POP) {
+			addr, err := popDialAddr(pop.Server)
+			if err != nil {
+				ch <- result{pop: pop, err: err}
+				return
+			}
+			conn, err := dialer.DialContext(raceCtx, "tcp", addr)
+			ch <- result{pop: pop, conn: conn, err: err}
+		}(p)
+	}
+
+	var errs []error
+	for i := range pops {
+		res := <-ch
+		if res.err != nil {
+			errs = append(errs, fmt.Errorf("%s: %w", res.pop.Server, res.err))
+			continue
+		}
+		cancel()
+		if remaining := len(pops) - 1 - i; remaining > 0 {
+			go func() {
+				for range remaining {
+					if extra := <-ch; extra.conn != nil {
+						_ = extra.conn.Close()
+					}
+				}
+			}()
+		}
+		return res.pop, res.conn, nil
+	}
+	return POP{}, nil, errors.Join(errs...)
+}
+
+// reuseFirstConn returns a DialContext that hands out first on the initial
+// dial and falls back to normal TCP dialing on subsequent reconnects.
+func reuseFirstConn(first net.Conn) (dial func(context.Context, string, string) (net.Conn, error), cleanup func()) {
+	var (
+		mu   sync.Mutex
+		conn = first
+	)
+	dialer := net.Dialer{Timeout: dialTimeout}
+	dial = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		mu.Lock()
+		c := conn
+		conn = nil
+		mu.Unlock()
+		if c != nil {
+			return c, nil
+		}
+		return dialer.DialContext(ctx, network, addr)
+	}
+	cleanup = func() {
+		mu.Lock()
+		c := conn
+		conn = nil
+		mu.Unlock()
+		if c != nil {
+			_ = c.Close()
+		}
+	}
+	return dial, cleanup
 }

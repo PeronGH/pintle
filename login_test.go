@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -257,5 +258,73 @@ func TestLoginMultipleSourcesRequiresFlag(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "--source-id") || !strings.Contains(err.Error(), "src_a") {
 		t.Fatalf("expected --source-id guidance error, got %v", err)
+	}
+}
+
+func TestRacePOPsAndReuseFirstConn(t *testing.T) {
+	closedLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	deadAddr := closedLn.Addr().String()
+	_ = closedLn.Close()
+
+	liveLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer liveLn.Close()
+	liveAddr := liveLn.Addr().String()
+
+	accepted := make(chan net.Conn, 4)
+	go func() {
+		for {
+			c, err := liveLn.Accept()
+			if err != nil {
+				return
+			}
+			accepted <- c
+		}
+	}()
+
+	pops := []POP{
+		{Server: "https://" + deadAddr, Region: "dead"},
+		{Server: "https://" + liveAddr, Region: "live", SNI: "ztna.example"},
+	}
+	winPOP, winConn, err := racePOPs(context.Background(), pops)
+	if err != nil {
+		t.Fatalf("racePOPs: %v", err)
+	}
+	if winPOP.Region != "live" || winPOP.SNI != "ztna.example" {
+		t.Fatalf("unexpected winning POP: %+v", winPOP)
+	}
+	serverConn1 := <-accepted
+	defer serverConn1.Close()
+
+	dialCtx, cleanup := reuseFirstConn(winConn)
+	defer cleanup()
+
+	c1, err := dialCtx(context.Background(), "tcp", liveAddr)
+	if err != nil {
+		t.Fatalf("first dial: %v", err)
+	}
+	if c1 != winConn {
+		t.Fatalf("expected first dial to reuse winning conn")
+	}
+	_ = c1.Close()
+
+	c2, err := dialCtx(context.Background(), "tcp", liveAddr)
+	if err != nil {
+		t.Fatalf("second dial: %v", err)
+	}
+	if c2 == winConn {
+		t.Fatalf("expected second dial to open a fresh conn")
+	}
+	serverConn2 := <-accepted
+	_ = serverConn2.Close()
+	_ = c2.Close()
+
+	if _, _, err := racePOPs(context.Background(), []POP{{Server: "https://" + deadAddr}}); err == nil {
+		t.Fatal("expected error when all POPs fail")
 	}
 }
