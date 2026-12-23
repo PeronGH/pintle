@@ -1,13 +1,14 @@
 package main
 
 import (
-	"crypto/rand"
+	"cmp"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 )
@@ -49,6 +50,9 @@ type POP struct {
 
 func loadState(path string) (*State, error) {
 	data, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w (run \"yunshu login\" first)", err)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -59,47 +63,31 @@ func loadState(path string) (*State, error) {
 	return &s, nil
 }
 
+// saveState replaces path atomically. os.CreateTemp gives the file mode 0600.
 func saveState(path string, s *State) error {
 	data, err := json.MarshalIndent(s, "", "  ")
 	if err != nil {
 		return err
 	}
-	data = append(data, '\n')
-
 	dir := filepath.Dir(path)
-	if dir != "." && dir != "" {
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return err
-		}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return err
 	}
 	tmp, err := os.CreateTemp(dir, ".yunshu-state-*.tmp")
 	if err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	cleanup := true
-	defer func() {
-		if cleanup {
-			_ = os.Remove(tmpPath)
-		}
-	}()
+	defer os.Remove(tmp.Name())
+	_, err = tmp.Write(append(data, '\n'))
+	if err := errors.Join(err, tmp.Close()); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
 
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	cleanup = false
-	return nil
+func (s *State) summary() string {
+	return fmt.Sprintf("corp=%s, device_id=%s, ia=%d POPs, pa=%d POPs, conn_groups=%d",
+		s.CorpCode, s.DeviceID, len(s.IA), len(s.PA), len(s.ConnGroups))
 }
 
 func (s *State) popsForLine(line string) ([]POP, error) {
@@ -143,54 +131,15 @@ func (s *State) selectPOP(line, override string) (POP, error) {
 // preserveFingerprints copies any manually pinned SSH host key fingerprints
 // from prev onto matching POP servers in s.
 func (s *State) preserveFingerprints(prev *State) {
-	if prev == nil {
-		return
-	}
-	fp := make(map[string]string, len(prev.IA)+len(prev.PA))
-	for _, p := range prev.IA {
+	pinned := make(map[string]string)
+	for _, p := range slices.Concat(prev.IA, prev.PA) {
 		if p.Fingerprint != "" {
-			fp[p.Server] = p.Fingerprint
+			pinned[p.Server] = p.Fingerprint
 		}
 	}
-	for _, p := range prev.PA {
-		if p.Fingerprint != "" {
-			fp[p.Server] = p.Fingerprint
+	for _, pops := range [][]POP{s.IA, s.PA} {
+		for i := range pops {
+			pops[i].Fingerprint = cmp.Or(pops[i].Fingerprint, pinned[pops[i].Server])
 		}
 	}
-	for i := range s.IA {
-		if f := fp[s.IA[i].Server]; f != "" && s.IA[i].Fingerprint == "" {
-			s.IA[i].Fingerprint = f
-		}
-	}
-	for i := range s.PA {
-		if f := fp[s.PA[i].Server]; f != "" && s.PA[i].Fingerprint == "" {
-			s.PA[i].Fingerprint = f
-		}
-	}
-}
-
-func normalizeControlServer(raw string) (string, error) {
-	s := strings.TrimRight(strings.TrimSpace(raw), "/")
-	if s == "" {
-		return "", errors.New("control server is required")
-	}
-	if !strings.Contains(s, "://") {
-		s = "https://" + s
-	}
-	u, err := url.Parse(s)
-	if err != nil || u.Host == "" {
-		return "", fmt.Errorf("invalid control server %q", raw)
-	}
-	return s, nil
-}
-
-func newUUIDv4() (string, error) {
-	var b [16]byte
-	if _, err := rand.Read(b[:]); err != nil {
-		return "", err
-	}
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x",
-		b[0:4], b[4:6], b[6:8], b[8:10], b[10:16]), nil
 }

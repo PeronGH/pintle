@@ -1,6 +1,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -8,10 +9,8 @@ import (
 	"io"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"os/signal"
-	"strings"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -31,15 +30,7 @@ func main() {
 }
 
 func newRootCmd() *cobra.Command {
-	var (
-		statePath     string
-		verbose       bool
-		listen        string
-		line          string
-		server        string
-		remotes       []string
-		upstreamProxy string
-	)
+	var opts proxyOptions
 
 	rootCmd := &cobra.Command{
 		Use:           "yunshu",
@@ -48,40 +39,25 @@ func newRootCmd() *cobra.Command {
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runProxy(cmd.Context(), proxyOptions{
-				StatePath:     statePath,
-				Listen:        listen,
-				Line:          line,
-				Server:        server,
-				Remotes:       remotes,
-				UpstreamProxy: upstreamProxy,
-				Verbose:       verbose,
-			})
+			return runProxy(cmd.Context(), opts)
 		},
 	}
 
-	rootCmd.PersistentFlags().StringVar(&statePath, "state", defaultStateFile, "path to state JSON file")
-	rootCmd.PersistentFlags().BoolVarP(&verbose, "verbose", "v", false, "enable verbose logging")
+	rootCmd.PersistentFlags().StringVar(&opts.StatePath, "state", defaultStateFile, "path to state JSON file")
+	rootCmd.PersistentFlags().BoolVarP(&opts.Verbose, "verbose", "v", false, "enable verbose logging")
 
-	rootCmd.Flags().StringVar(&listen, "listen", "127.0.0.1:1080", "local mixed SOCKS5 + HTTP proxy address (empty disables)")
-	rootCmd.Flags().StringVar(&line, "line", "ia", "tunnel line: ia or pa")
-	rootCmd.Flags().StringVar(&server, "server", "", "POP server override (defaults to first POP for --line in state)")
-	rootCmd.Flags().StringArrayVar(&remotes, "remote", nil, "additional direct Chisel TCP remote, e.g. 127.0.0.1:18080:example.com:443 (repeatable)")
-	rootCmd.Flags().StringVar(&upstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach the POP")
+	rootCmd.Flags().StringVar(&opts.Listen, "listen", "127.0.0.1:1080", "local mixed SOCKS5 + HTTP proxy address (empty disables)")
+	rootCmd.Flags().StringVar(&opts.Line, "line", "ia", "tunnel line: ia or pa")
+	rootCmd.Flags().StringVar(&opts.Server, "server", "", "POP server override (defaults to first POP for --line in state)")
+	rootCmd.Flags().StringArrayVar(&opts.Remotes, "remote", nil, "additional direct Chisel TCP remote, e.g. 127.0.0.1:18080:example.com:443 (repeatable)")
+	rootCmd.Flags().StringVar(&opts.UpstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach the POP")
 
-	rootCmd.AddCommand(newLoginCmd(&statePath), newRefreshCmd(&statePath), newServersCmd(&statePath), newNACCmd(&statePath))
+	rootCmd.AddCommand(newLoginCmd(&opts.StatePath), newRefreshCmd(&opts.StatePath), newServersCmd(&opts.StatePath), newNACCmd(&opts.StatePath))
 	return rootCmd
 }
 
 func newLoginCmd(statePath *string) *cobra.Command {
-	var (
-		controlServer string
-		corpCode      string
-		deviceID      string
-		sourceID      string
-		timeout       time.Duration
-		noBrowser     bool
-	)
+	var opts loginOptions
 
 	cmd := &cobra.Command{
 		Use:   "login",
@@ -89,37 +65,19 @@ func newLoginCmd(statePath *string) *cobra.Command {
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			prev, err := loadState(*statePath)
-			if err != nil && !errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) {
+				prev = &State{}
+			} else if err != nil {
 				return err
 			}
-			if prev != nil {
-				if controlServer == "" {
-					controlServer = prev.ControlServer
-				}
-				if corpCode == "" {
-					corpCode = prev.CorpCode
-				}
-				if deviceID == "" {
-					deviceID = prev.DeviceID
-				}
-				if sourceID == "" {
-					sourceID = prev.SourceID
-				}
-			}
+			opts.ControlServer = cmp.Or(opts.ControlServer, prev.ControlServer)
+			opts.CorpCode = cmp.Or(opts.CorpCode, prev.CorpCode)
+			opts.DeviceID = cmp.Or(opts.DeviceID, prev.DeviceID)
+			opts.SourceID = cmp.Or(opts.SourceID, prev.SourceID)
+			opts.Out = cmd.OutOrStdout()
+			opts.ErrOut = cmd.ErrOrStderr()
 
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-
-			state, err := runLoginFlow(ctx, loginOptions{
-				ControlServer: controlServer,
-				CorpCode:      corpCode,
-				DeviceID:      deviceID,
-				SourceID:      sourceID,
-				Timeout:       timeout,
-				NoBrowser:     noBrowser,
-				Out:           cmd.OutOrStdout(),
-				ErrOut:        cmd.ErrOrStderr(),
-			})
+			state, err := runLoginFlow(cmd.Context(), opts)
 			if err != nil {
 				return err
 			}
@@ -127,18 +85,17 @@ func newLoginCmd(statePath *string) *cobra.Command {
 			if err := saveState(*statePath, state); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Saved state to %s (corp=%s, device_id=%s, ia=%d POPs, pa=%d POPs, conn_groups=%d)\n",
-				*statePath, state.CorpCode, state.DeviceID, len(state.IA), len(state.PA), len(state.ConnGroups))
+			fmt.Fprintf(cmd.OutOrStdout(), "Saved state to %s (%s)\n", *statePath, state.summary())
 			return nil
 		},
 	}
 
-	cmd.Flags().StringVar(&controlServer, "server", "", "control-plane URL, e.g. https://ztna.example.com:8443")
-	cmd.Flags().StringVar(&corpCode, "corp", "", "enterprise corp code")
-	cmd.Flags().StringVar(&deviceID, "device-id", "", "device ID UUID (reuses existing state or generates one)")
-	cmd.Flags().StringVar(&sourceID, "source-id", "", "identity source ID (auto-selected when unique)")
-	cmd.Flags().DurationVar(&timeout, "timeout", 5*time.Minute, "maximum wait time for browser SSO completion")
-	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "do not attempt to launch a local browser")
+	cmd.Flags().StringVar(&opts.ControlServer, "server", "", "control-plane URL, e.g. https://ztna.example.com:8443")
+	cmd.Flags().StringVar(&opts.CorpCode, "corp", "", "enterprise corp code")
+	cmd.Flags().StringVar(&opts.DeviceID, "device-id", "", "device ID UUID (reuses existing state or generates one)")
+	cmd.Flags().StringVar(&opts.SourceID, "source-id", "", "identity source ID (auto-selected when unique)")
+	cmd.Flags().DurationVar(&opts.Timeout, "timeout", 5*time.Minute, "maximum wait time for browser SSO completion")
+	cmd.Flags().BoolVar(&opts.NoBrowser, "no-browser", false, "do not attempt to launch a local browser")
 	return cmd
 }
 
@@ -148,22 +105,18 @@ func newRefreshCmd(statePath *string) *cobra.Command {
 		Short: "Refresh user attributes and POP lists using the saved token",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			prev, err := loadRequiredState(*statePath)
+			prev, err := loadState(*statePath)
 			if err != nil {
 				return err
 			}
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt, syscall.SIGTERM)
-			defer stop()
-
-			next, err := refreshState(ctx, prev, nil, cmd.ErrOrStderr())
+			next, err := refreshState(cmd.Context(), prev, cmd.ErrOrStderr())
 			if err != nil {
 				return err
 			}
 			if err := saveState(*statePath, next); err != nil {
 				return err
 			}
-			fmt.Fprintf(cmd.OutOrStdout(), "Refreshed %s (corp=%s, device_id=%s, ia=%d POPs, pa=%d POPs, conn_groups=%d)\n",
-				*statePath, next.CorpCode, next.DeviceID, len(next.IA), len(next.PA), len(next.ConnGroups))
+			fmt.Fprintf(cmd.OutOrStdout(), "Refreshed %s (%s)\n", *statePath, next.summary())
 			return nil
 		},
 	}
@@ -177,24 +130,13 @@ func newServersCmd(statePath *string) *cobra.Command {
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			state, err := loadState(*statePath)
 			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					return fmt.Errorf("state file %s not found (run \"yunshu login\" first)", *statePath)
-				}
 				return err
 			}
 			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
 			fmt.Fprintln(tw, "LINE\tSERVER\tCLUSTER\tREGION")
 			writeRows := func(line string, pops []POP) {
 				for _, p := range pops {
-					cluster := p.Cluster
-					if cluster == "" {
-						cluster = "-"
-					}
-					region := p.Region
-					if region == "" {
-						region = "-"
-					}
-					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", line, p.Server, cluster, region)
+					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", line, p.Server, cmp.Or(p.Cluster, "-"), cmp.Or(p.Region, "-"))
 				}
 			}
 			writeRows("ia", state.IA)
@@ -212,20 +154,13 @@ func newNACCmd(statePath *string) *cobra.Command {
 		Short: "Fetch 802.1X (NAC) wired and Wi-Fi connection profiles",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			state, err := loadRequiredState(*statePath)
+			state, err := loadState(*statePath)
 			if err != nil {
 				return err
 			}
-			controlServer, err := normalizeControlServer(state.ControlServer)
+			cc, err := newControlClient(state.ControlServer, state.DeviceID, state.Token)
 			if err != nil {
 				return err
-			}
-
-			cc := &controlClient{
-				baseURL:  controlServer,
-				deviceID: state.DeviceID,
-				token:    strings.TrimSpace(state.Token),
-				http:     &http.Client{Timeout: 30 * time.Second},
 			}
 			profile, err := cc.fetchNACProfile(cmd.Context(), accountVersion)
 			if err != nil {
@@ -241,20 +176,6 @@ func newNACCmd(statePath *string) *cobra.Command {
 	return cmd
 }
 
-func loadRequiredState(path string) (*State, error) {
-	state, err := loadState(path)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return nil, fmt.Errorf("state file %s not found (run \"yunshu login\" first)", path)
-		}
-		return nil, err
-	}
-	if strings.TrimSpace(state.Token) == "" {
-		return nil, fmt.Errorf("state file %s has no token (run \"yunshu login\" first)", path)
-	}
-	return state, nil
-}
-
 type proxyOptions struct {
 	StatePath     string
 	Listen        string
@@ -266,7 +187,7 @@ type proxyOptions struct {
 }
 
 func runProxy(ctx context.Context, opts proxyOptions) error {
-	state, err := loadRequiredState(opts.StatePath)
+	state, err := loadState(opts.StatePath)
 	if err != nil {
 		return err
 	}

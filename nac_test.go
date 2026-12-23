@@ -47,11 +47,9 @@ func TestFetchNACProfile(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cc := &controlClient{
-		baseURL:  srv.URL,
-		deviceID: "dev-1",
-		token:    "jwt-tok",
-		http:     srv.Client(),
+	cc, err := newControlClient(srv.URL, "dev-1", "jwt-tok")
+	if err != nil {
+		t.Fatal(err)
 	}
 	prof, err := cc.fetchNACProfile(context.Background(), "v2")
 	if err != nil {

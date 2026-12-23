@@ -152,11 +152,9 @@ func TestLoginFlowAndStatePersistence(t *testing.T) {
 		CorpCode:      "acme",
 		DeviceID:      "dev-123",
 		Timeout:       5 * time.Second,
-		PollInterval:  10 * time.Millisecond,
 		NoBrowser:     true,
 		Out:           &stdout,
 		ErrOut:        &stderr,
-		HTTPClient:    srv.Client(),
 	})
 	if err != nil {
 		t.Fatalf("runLoginFlow: %v (stderr: %s)", err, stderr.String())
@@ -237,7 +235,6 @@ func TestLoginMultipleSourcesRequiresFlag(t *testing.T) {
 		ControlServer: srv.URL,
 		CorpCode:      "acme",
 		NoBrowser:     true,
-		HTTPClient:    srv.Client(),
 	})
 	if err == nil || !strings.Contains(err.Error(), "--source-id") || !strings.Contains(err.Error(), "src_a") {
 		t.Fatalf("expected --source-id guidance error, got %v", err)
@@ -294,7 +291,7 @@ func TestRefreshState(t *testing.T) {
 			PA:            []POP{{Server: "https://pa1.example:2117", Fingerprint: "keep-fp="}},
 		}
 		var stderr bytes.Buffer
-		next, err := refreshState(context.Background(), prev, srv.Client(), &stderr)
+		next, err := refreshState(context.Background(), prev, &stderr)
 		if err != nil {
 			t.Fatalf("refreshState: %v", err)
 		}
@@ -323,7 +320,7 @@ func TestRefreshState(t *testing.T) {
 
 		prev := &State{ControlServer: srv.URL, DeviceID: "dev-1", Token: "revoked-jwt"}
 		var stderr bytes.Buffer
-		if _, err := refreshState(context.Background(), prev, srv.Client(), &stderr); err == nil {
+		if _, err := refreshState(context.Background(), prev, &stderr); err == nil {
 			t.Fatal("expected error on 401")
 		}
 	})

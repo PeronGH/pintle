@@ -1,0 +1,289 @@
+package main
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"slices"
+	"strings"
+	"time"
+)
+
+const (
+	yunshuAppVersion    = "2.3.10.104"
+	yunshuPluginVersion = "2.3.10.104"
+	tokenPollInterval   = time.Second
+	tokenPendingCode    = -102
+)
+
+type controlClient struct {
+	baseURL  string
+	deviceID string
+	token    string
+	http     http.Client
+}
+
+func newControlClient(server, deviceID, token string) (*controlClient, error) {
+	baseURL := strings.TrimRight(strings.TrimSpace(server), "/")
+	if baseURL == "" {
+		return nil, errors.New("control server is required")
+	}
+	if !strings.Contains(baseURL, "://") {
+		baseURL = "https://" + baseURL
+	}
+	if u, err := url.Parse(baseURL); err != nil || u.Host == "" {
+		return nil, fmt.Errorf("invalid control server %q", server)
+	}
+	return &controlClient{
+		baseURL:  baseURL,
+		deviceID: deviceID,
+		token:    token,
+		http:     http.Client{Timeout: 30 * time.Second},
+	}, nil
+}
+
+type envelope[T any] struct {
+	Code    int    `json:"code"`
+	Message string `json:"message"`
+	Detail  string `json:"detail"`
+	Data    T      `json:"data"`
+}
+
+type apiError struct {
+	path    string
+	code    int
+	message string
+}
+
+func (e *apiError) Error() string {
+	return fmt.Sprintf("%s failed (code=%d): %s", e.path, e.code, e.message)
+}
+
+// callAPI returns the data of a successful control-plane response. POST requests
+// carry an empty JSON object, the only body the used endpoints need.
+func callAPI[T any](ctx context.Context, c *controlClient, method, path string, query url.Values) (T, error) {
+	var env envelope[T]
+	endpoint := c.baseURL + path
+	if len(query) > 0 {
+		endpoint += "?" + query.Encode()
+	}
+	var body io.Reader
+	if method == http.MethodPost {
+		body = strings.NewReader("{}")
+	}
+	req, err := http.NewRequestWithContext(ctx, method, endpoint, body)
+	if err != nil {
+		return env.Data, err
+	}
+	req.Header.Set("Accept-Language", "zh-CN")
+	req.Header.Set("OsType", "linux")
+	req.Header.Set("AppVersion", yunshuAppVersion)
+	req.Header.Set("DevSN", c.deviceID)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	if c.token != "" {
+		req.Header.Set("Authorization", "Bearer "+c.token)
+		req.Header.Set("Cookie", fmt.Sprintf("__Host-brizoo-token=%s;devSerialId=%s;osType=linux", c.token, c.deviceID))
+	}
+
+	resp, err := c.http.Do(req)
+	if err != nil {
+		return env.Data, err
+	}
+	defer resp.Body.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return env.Data, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return env.Data, fmt.Errorf("%s: HTTP %d: %s", path, resp.StatusCode, bytes.TrimSpace(raw))
+	}
+	// Failures may carry data of another type, so the code takes precedence over decode errors.
+	decodeErr := json.Unmarshal(raw, &env)
+	if env.Code != 0 && env.Code != 200 {
+		return env.Data, &apiError{path, env.Code, strings.TrimSpace(env.Message + " " + env.Detail)}
+	}
+	if decodeErr != nil {
+		return env.Data, fmt.Errorf("%s: decode JSON: %w", path, decodeErr)
+	}
+	return env.Data, nil
+}
+
+type corpMetadata struct {
+	AuthURL        string `json:"authUrl"`
+	IdenSourceList []struct {
+		SourceID string `json:"source_id"`
+		AuthName string `json:"auth_name"`
+	} `json:"idenSourceList"`
+}
+
+func (c *controlClient) fetchCorpMetadata(ctx context.Context, corpCode, linuxState, sourceID string) (corpMetadata, error) {
+	q := url.Values{
+		"corp_code":       {corpCode},
+		"osType":          {"linux"},
+		"linux_device_id": {c.deviceID},
+		"linux_state":     {linuxState},
+		"app_version":     {yunshuAppVersion},
+		"plugin_version":  {yunshuPluginVersion},
+	}
+	if sourceID != "" {
+		q.Set("source_id", sourceID)
+	}
+	return callAPI[corpMetadata](ctx, c, http.MethodGet, "/innerApi/v1/spa/authServer/corpMetadata", q)
+}
+
+func (c *controlClient) pollLinuxToken(ctx context.Context, linuxState string) (string, error) {
+	q := url.Values{
+		"linux_state":    {linuxState},
+		"app_version":    {yunshuAppVersion},
+		"plugin_version": {yunshuPluginVersion},
+	}
+	ticker := time.NewTicker(tokenPollInterval)
+	defer ticker.Stop()
+
+	for {
+		token, err := callAPI[string](ctx, c, http.MethodGet, "/innerApi/v1/spa/authServer/linux/token", q)
+		if token = strings.TrimSpace(token); err == nil && token != "" {
+			return token, nil
+		}
+		if apiErr, ok := errors.AsType[*apiError](err); ok && apiErr.code != tokenPendingCode {
+			return "", err
+		}
+
+		select {
+		case <-ctx.Done():
+			return "", fmt.Errorf("login timed out or canceled: %w", ctx.Err())
+		case <-ticker.C:
+		}
+	}
+}
+
+func (c *controlClient) fetchUserAttr(ctx context.Context) (json.RawMessage, error) {
+	attr, err := callAPI[json.RawMessage](ctx, c, http.MethodPost, "/api/agent/v1/attributes", nil)
+	if string(attr) == "null" {
+		attr = nil
+	}
+	return attr, err
+}
+
+func (c *controlClient) fetchIAPOPs(ctx context.Context) ([]POP, error) {
+	type config struct {
+		L1ProxyServers []struct {
+			Host string `json:"host"`
+		} `json:"l1_proxy_servers"`
+	}
+	cfg, err := callAPI[config](ctx, c, http.MethodGet, "/api/agent/v1/configs/ia", nil)
+	if err != nil {
+		return nil, err
+	}
+	var pops []POP
+	for _, s := range cfg.L1ProxyServers {
+		if h := strings.TrimSpace(s.Host); h != "" {
+			pops = append(pops, POP{Server: h})
+		}
+	}
+	return pops, nil
+}
+
+type popCluster struct {
+	Name     string `json:"name"`
+	Priority int    `json:"priority"`
+	Servers  []struct {
+		Host   string `json:"host"`
+		SNI    string `json:"sni"`
+		Region string `json:"region"`
+	} `json:"servers"`
+}
+
+func (c *controlClient) fetchPAConfig(ctx context.Context) ([]POP, []ConnGroup, error) {
+	type config struct {
+		DefaultConfig struct {
+			POPClusters []popCluster `json:"pop_clusters"`
+			ConnGroups  []ConnGroup  `json:"conn_groups"`
+		} `json:"default_config"`
+	}
+	cfg, err := callAPI[config](ctx, c, http.MethodPost, "/api/agent/v1/configs/pa_v3", nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	clusters := cfg.DefaultConfig.POPClusters
+	slices.SortStableFunc(clusters, func(a, b popCluster) int {
+		return cmp.Compare(b.Priority, a.Priority)
+	})
+	var pops []POP
+	for _, cl := range clusters {
+		for _, s := range cl.Servers {
+			if h := strings.TrimSpace(s.Host); h != "" {
+				pops = append(pops, POP{
+					Server:   h,
+					SNI:      strings.TrimSpace(s.SNI),
+					Region:   strings.TrimSpace(s.Region),
+					Cluster:  strings.TrimSpace(cl.Name),
+					Priority: cl.Priority,
+				})
+			}
+		}
+	}
+	return pops, cfg.DefaultConfig.ConnGroups, nil
+}
+
+// syncState fetches the user attributes and POP lists into state. Sections that
+// fail keep their previous value and are reported to errOut; it returns an error
+// only if every section fails.
+func (c *controlClient) syncState(ctx context.Context, state *State, errOut io.Writer) error {
+	attr, attrErr := c.fetchUserAttr(ctx)
+	if attrErr == nil {
+		state.UserAttr = attr
+		if state.SourceID == "" {
+			state.SourceID = userAttrSourceID(attr)
+		}
+	}
+	ia, iaErr := c.fetchIAPOPs(ctx)
+	if iaErr == nil {
+		state.IA = ia
+	}
+	pa, groups, paErr := c.fetchPAConfig(ctx)
+	if paErr == nil {
+		state.PA, state.ConnGroups = pa, groups
+	}
+
+	if attrErr != nil && iaErr != nil && paErr != nil {
+		return errors.Join(attrErr, iaErr, paErr)
+	}
+	for _, err := range []error{attrErr, iaErr, paErr} {
+		if err != nil {
+			fmt.Fprintln(errOut, "warning:", err)
+		}
+	}
+	return nil
+}
+
+func userAttrSourceID(raw json.RawMessage) string {
+	var attr struct {
+		IdenSourceID string `json:"iden_source_id"`
+	}
+	_ = json.Unmarshal(raw, &attr)
+	return strings.TrimSpace(attr.IdenSourceID)
+}
+
+func refreshState(ctx context.Context, prev *State, errOut io.Writer) (*State, error) {
+	cc, err := newControlClient(prev.ControlServer, prev.DeviceID, prev.Token)
+	if err != nil {
+		return nil, err
+	}
+	next := *prev
+	if err := cc.syncState(ctx, &next, errOut); err != nil {
+		return nil, err
+	}
+	next.preserveFingerprints(prev)
+	next.UpdatedAt = time.Now().UTC()
+	return &next, nil
+}

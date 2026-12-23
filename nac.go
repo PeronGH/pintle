@@ -1,8 +1,8 @@
 package main
 
 import (
+	"cmp"
 	"context"
-	"fmt"
 	"net/http"
 	"net/url"
 	"strings"
@@ -35,12 +35,6 @@ type NACWiFiEntry struct {
 	NACAuthProfile
 }
 
-type nacProfileResp struct {
-	Code    int            `json:"code"`
-	Message string         `json:"message"`
-	Data    nacProfileData `json:"data"`
-}
-
 type nacProfileData struct {
 	TerminalID     string `json:"te_id"`
 	AccountVersion string `json:"account_version"`
@@ -57,36 +51,29 @@ type nacProfileData struct {
 }
 
 func (c *controlClient) fetchNACProfile(ctx context.Context, accountVersion string) (*NACProfile, error) {
-	var q url.Values
-	if v := strings.TrimSpace(accountVersion); v != "" {
-		q = url.Values{"account_version": {v}}
+	q := url.Values{}
+	if accountVersion != "" {
+		q.Set("account_version", accountVersion)
 	}
-	var resp nacProfileResp
-	if err := c.doJSON(ctx, http.MethodGet, "/api/agent/v1/nac/get_profile", q, nil, &resp); err != nil {
+	data, err := callAPI[nacProfileData](ctx, c, http.MethodGet, "/api/agent/v1/nac/get_profile", q)
+	if err != nil {
 		return nil, err
-	}
-	if resp.Code != 200 && resp.Code != 0 {
-		return nil, fmt.Errorf("nac/get_profile failed (code=%d): %s", resp.Code, resp.Message)
 	}
 
 	out := &NACProfile{
-		TerminalID:     strings.TrimSpace(resp.Data.TerminalID),
-		AccountVersion: strings.TrimSpace(resp.Data.AccountVersion),
+		TerminalID:     strings.TrimSpace(data.TerminalID),
+		AccountVersion: strings.TrimSpace(data.AccountVersion),
 	}
-	if wp := resp.Data.WireProfile; wp != nil && (strings.TrimSpace(wp.UserData) != "" || strings.TrimSpace(wp.Config) != "") {
+	if wp := data.WireProfile; wp != nil && (strings.TrimSpace(wp.UserData) != "" || strings.TrimSpace(wp.Config) != "") {
 		auth, _ := parseNACUserData(wp.UserData)
 		auth.Config = strings.TrimSpace(wp.Config)
 		out.Wired = &auth
 	}
-	for _, w := range resp.Data.WiFiProfile {
+	for _, w := range data.WiFiProfile {
 		auth, userSSID := parseNACUserData(w.UserData)
 		auth.Config = strings.TrimSpace(w.Config)
-		ssid := strings.TrimSpace(w.SSID)
-		if ssid == "" {
-			ssid = userSSID
-		}
 		out.WiFi = append(out.WiFi, NACWiFiEntry{
-			SSID:           ssid,
+			SSID:           cmp.Or(strings.TrimSpace(w.SSID), userSSID),
 			Hidden:         w.IsHidden,
 			NACAuthProfile: auth,
 		})
@@ -99,11 +86,7 @@ func parseNACUserData(raw string) (NACAuthProfile, string) {
 		auth NACAuthProfile
 		ssid string
 	)
-	for _, line := range strings.Split(raw, "\n") {
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
+	for line := range strings.SplitSeq(raw, "\n") {
 		k, v, ok := strings.Cut(line, "=")
 		if !ok {
 			continue
