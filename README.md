@@ -7,18 +7,16 @@ Lightweight CLI client for EagleCloud Yunshu Chisel-derived POP tunnels, exposin
 ```bash
 go build -o yunshu .
 
-./yunshu \
-  -server https://pop.example.com:2117 \
-  -line pa \
-  -token-file /path/to/jwt \
-  -fingerprint '<POP_SSH_SHA256_FINGERPRINT>' \
-  -tls-skip-verify \
-  -listen 127.0.0.1:1080
+# Authenticate via browser SSO and write ./yunshu-state.json (mode 0600)
+./yunshu login --server https://ztna.example.com:8443 --corp acme
+
+# Start the local mixed SOCKS5 + HTTP proxy using ./yunshu-state.json
+./yunshu --line pa
 ```
 
-`-token-file` should contain the raw control-plane JWT (mode `0600`, without the `__Host-brizoo-token=` prefix).
+Re-running `./yunshu login` reuses `control_server`, `corp_code`, `device_id`, and any manually pinned POP `fingerprint` values from the existing state file.
 
-Both SOCKS5 and HTTP proxy clients can use the same `-listen` address:
+Both SOCKS5 and HTTP proxy clients share the same `--listen` address (default `127.0.0.1:1080`):
 
 ```bash
 curl --socks5-hostname 127.0.0.1:1080 https://example.com/
@@ -26,4 +24,4 @@ curl -x http://127.0.0.1:1080 https://example.com/
 curl -x http://127.0.0.1:1080 http://example.com/
 ```
 
-Additional direct TCP port forwards can be passed with repeatable `-remote` flags (e.g. `-remote 127.0.0.1:18080:app.internal:443`).
+Additional direct TCP port forwards can be passed with repeatable `--remote` flags (e.g. `--remote 127.0.0.1:18080:app.internal:443`).
