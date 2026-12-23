@@ -3,12 +3,9 @@ package main
 import (
 	"cmp"
 	"context"
-	"crypto/tls"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
-	"log"
 	"net"
 	"os"
 	"os/signal"
@@ -19,9 +16,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	chclient "github.com/jpillora/chisel/client"
 	"github.com/spf13/cobra"
-	"golang.org/x/sync/errgroup"
 )
 
 func main() {
@@ -79,6 +74,8 @@ Listeners sharing the same <line> and <server> reuse a single tunnel.`,
 	}
 
 	cmd.Flags().StringVar(&opts.UpstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach POPs")
+	cmd.Flags().DurationVar(&opts.RefreshInterval, "refresh-interval", defaultRefreshInterval, "interval for refreshing POP lists and user attributes in memory")
+	cmd.Flags().IntVar(&opts.MaxRetries, "max-retries", defaultMaxRetries, "maximum consecutive reconnect retries per tunnel before closing its listeners")
 	cmd.Flags().BoolVarP(&opts.Verbose, "verbose", "v", false, "enable verbose logging")
 	return cmd
 }
@@ -207,10 +204,17 @@ type listenSpec struct {
 }
 
 type listenOptions struct {
-	AuthPath      string
-	Specs         []listenSpec
-	UpstreamProxy string
-	Verbose       bool
+	AuthPath        string
+	Specs           []listenSpec
+	RefreshInterval time.Duration
+	MaxRetries      int
+	UpstreamProxy   string
+	Verbose         bool
+
+	// Test hooks; zero values use production defaults.
+	minBackoff     time.Duration
+	maxBackoff     time.Duration
+	stableDuration time.Duration
 }
 
 type tunnelKey struct {
@@ -320,185 +324,4 @@ func parseListenAddr(raw string) (string, error) {
 		return "", fmt.Errorf("invalid listen port %q", raw)
 	}
 	return raw, nil
-}
-
-func runListen(ctx context.Context, opts listenOptions) error {
-	auth, err := loadAuth(opts.AuthPath)
-	if err != nil {
-		return err
-	}
-	cc, err := auth.controlClient()
-	if err != nil {
-		return err
-	}
-
-	type tunnelGroup struct {
-		key         tunnelKey
-		specs       []listenSpec
-		pop         POP
-		client      *chclient.Client
-		closeUnused func()
-	}
-	var (
-		groups   []*tunnelGroup
-		byKey    = make(map[tunnelKey]*tunnelGroup)
-		needIAGA bool
-		needPA   bool
-	)
-	for _, s := range opts.Specs {
-		key := tunnelKey{line: s.Line, server: s.Server}
-		grp, ok := byKey[key]
-		if !ok {
-			grp = &tunnelGroup{key: key}
-			byKey[key] = grp
-			groups = append(groups, grp)
-			if s.Line == "pa" {
-				needPA = true
-			} else {
-				needIAGA = true
-			}
-		}
-		grp.specs = append(grp.specs, s)
-	}
-
-	var (
-		userAttr json.RawMessage
-		iaPOPs   []POP
-		paPOPs   []POP
-	)
-	fetchGroup, fetchCtx := errgroup.WithContext(ctx)
-	fetchGroup.Go(func() error {
-		var err error
-		userAttr, err = cc.fetchUserAttr(fetchCtx)
-		return err
-	})
-	if needIAGA {
-		fetchGroup.Go(func() error {
-			var err error
-			iaPOPs, err = cc.fetchIAAndGAPOPs(fetchCtx)
-			return err
-		})
-	}
-	if needPA {
-		fetchGroup.Go(func() error {
-			var err error
-			paPOPs, err = cc.fetchPAPOPs(fetchCtx)
-			return err
-		})
-	}
-	if err := fetchGroup.Wait(); err != nil {
-		return err
-	}
-
-	defer func() {
-		for _, grp := range groups {
-			if grp.closeUnused != nil {
-				grp.closeUnused()
-			}
-		}
-	}()
-
-	setupGroup, setupCtx := errgroup.WithContext(ctx)
-	for _, grp := range groups {
-		setupGroup.Go(func() error {
-			pops := iaPOPs
-			if grp.key.line == "pa" {
-				pops = paPOPs
-			}
-			var (
-				pop        POP
-				dialTLSCtx func(context.Context, string, string) (net.Conn, error)
-				err        error
-			)
-			if grp.key.server != "" || opts.UpstreamProxy != "" || len(pops) <= 1 {
-				pop, err = selectPOP(pops, grp.key.line, grp.key.server)
-				if err != nil {
-					return err
-				}
-			} else {
-				var firstConn net.Conn
-				pop, firstConn, err = racePOPs(setupCtx, pops)
-				if err != nil {
-					return err
-				}
-				tlsDialer := &tls.Dialer{
-					NetDialer: &net.Dialer{Timeout: dialTimeout},
-					Config:    popTLSConfig(pop),
-				}
-				dialTLSCtx, grp.closeUnused = reuseFirstConn(firstConn, tlsDialer.DialContext)
-			}
-			client, err := chclient.NewClient(&chclient.Config{
-				Server:           pop.Server,
-				KeepAlive:        10 * time.Second,
-				MaxRetryCount:    -1,
-				MaxRetryInterval: 30 * time.Second,
-				Proxy:            opts.UpstreamProxy,
-				DialTLSContext:   dialTLSCtx,
-				TLS: chclient.TLSConfig{
-					SkipVerify: true,
-					ServerName: pop.SNI,
-				},
-				Yunshu: &chclient.YunshuConfig{
-					Token:    auth.Token,
-					Line:     grp.key.line,
-					UserAttr: userAttr,
-				},
-			})
-			if err != nil {
-				return err
-			}
-			client.Debug = opts.Verbose
-			grp.pop = pop
-			grp.client = client
-			return nil
-		})
-	}
-	if err := setupGroup.Wait(); err != nil {
-		return err
-	}
-
-	type boundListener struct {
-		ln   net.Listener
-		spec listenSpec
-		grp  *tunnelGroup
-	}
-	bound := make([]boundListener, 0, len(opts.Specs))
-	for _, grp := range groups {
-		for _, spec := range grp.specs {
-			ln, err := net.Listen("tcp", spec.Listen)
-			if err != nil {
-				for _, b := range bound {
-					_ = b.ln.Close()
-				}
-				return err
-			}
-			bound = append(bound, boundListener{ln: ln, spec: spec, grp: grp})
-		}
-	}
-
-	logger := log.New(io.Discard, "", 0)
-	if opts.Verbose {
-		logger = log.Default()
-	}
-
-	g, ctx := errgroup.WithContext(ctx)
-	for _, b := range bound {
-		if b.spec.Remote == "" {
-			log.Printf("listening on %s -> %s (%s, SOCKS5+HTTP)", b.ln.Addr(), b.grp.pop.Server, b.grp.key.line)
-			g.Go(func() error { return serveMixedProxy(ctx, b.ln, b.grp.client.DialContext, logger) })
-		} else {
-			log.Printf("listening on %s -> %s via %s (%s)", b.ln.Addr(), b.spec.Remote, b.grp.pop.Server, b.grp.key.line)
-			g.Go(func() error { return serveTCPForward(ctx, b.ln, b.grp.client.DialContext, b.spec.Remote, logger) })
-		}
-	}
-	for _, grp := range groups {
-		if err := grp.client.Start(ctx); err != nil {
-			for _, b := range bound {
-				_ = b.ln.Close()
-			}
-			return err
-		}
-		g.Go(grp.client.Wait)
-	}
-	return g.Wait()
 }
