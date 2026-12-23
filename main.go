@@ -31,30 +31,41 @@ func main() {
 }
 
 func newRootCmd() *cobra.Command {
-	var opts proxyOptions
+	var authPath string
 
 	rootCmd := &cobra.Command{
 		Use:           "yunshu",
 		Short:         "EagleCloud Yunshu CLI client and mixed SOCKS5/HTTP proxy",
-		Args:          cobra.NoArgs,
 		SilenceUsage:  true,
 		SilenceErrors: true,
+	}
+
+	rootCmd.PersistentFlags().StringVar(&authPath, "auth", defaultAuthFile, "path to auth JSON file")
+	rootCmd.AddCommand(newConnectCmd(&authPath), newLoginCmd(&authPath), newServersCmd(&authPath), newNACCmd(&authPath))
+	return rootCmd
+}
+
+func newConnectCmd(authPath *string) *cobra.Command {
+	var opts connectOptions
+
+	cmd := &cobra.Command{
+		Use:   "connect",
+		Short: "Connect to a POP tunnel and expose a local mixed SOCKS5/HTTP proxy",
+		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runProxy(cmd.Context(), opts)
+			opts.AuthPath = *authPath
+			return runConnect(cmd.Context(), opts)
 		},
 	}
 
-	rootCmd.PersistentFlags().StringVar(&opts.AuthPath, "auth", defaultAuthFile, "path to auth JSON file")
-	rootCmd.PersistentFlags().BoolVarP(&opts.Verbose, "verbose", "v", false, "enable verbose logging")
-
-	rootCmd.Flags().StringVar(&opts.Listen, "listen", "127.0.0.1:1080", "local mixed SOCKS5 + HTTP proxy address (empty disables)")
-	rootCmd.Flags().StringVar(&opts.Line, "line", "ia", "tunnel line: ia, ga, or pa")
-	rootCmd.Flags().StringVar(&opts.Server, "server", "", "POP server override (defaults to first POP for --line)")
-	rootCmd.Flags().StringArrayVar(&opts.Remotes, "remote", nil, "additional direct Chisel TCP remote, e.g. 127.0.0.1:18080:example.com:443 (repeatable)")
-	rootCmd.Flags().StringVar(&opts.UpstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach the POP")
-
-	rootCmd.AddCommand(newLoginCmd(&opts.AuthPath), newServersCmd(&opts.AuthPath), newNACCmd(&opts.AuthPath))
-	return rootCmd
+	cmd.Flags().StringVar(&opts.Line, "line", "", "tunnel line: ia, ga, or pa (required)")
+	cmd.Flags().StringVar(&opts.Listen, "listen", "127.0.0.1:1080", "local mixed SOCKS5 + HTTP proxy address (empty disables)")
+	cmd.Flags().StringVar(&opts.Server, "server", "", "POP server override (defaults to first POP for --line)")
+	cmd.Flags().StringArrayVar(&opts.Remotes, "remote", nil, "additional direct Chisel TCP remote, e.g. 127.0.0.1:18080:example.com:443 (repeatable)")
+	cmd.Flags().StringVar(&opts.UpstreamProxy, "proxy", "", "optional HTTP or SOCKS5 proxy URL to reach the POP")
+	cmd.Flags().BoolVarP(&opts.Verbose, "verbose", "v", false, "enable verbose logging")
+	_ = cmd.MarkFlagRequired("line")
+	return cmd
 }
 
 func newLoginCmd(authPath *string) *cobra.Command {
@@ -173,7 +184,7 @@ func newNACCmd(authPath *string) *cobra.Command {
 	return cmd
 }
 
-type proxyOptions struct {
+type connectOptions struct {
 	AuthPath      string
 	Listen        string
 	Line          string
@@ -183,7 +194,7 @@ type proxyOptions struct {
 	Verbose       bool
 }
 
-func runProxy(ctx context.Context, opts proxyOptions) error {
+func runConnect(ctx context.Context, opts connectOptions) error {
 	auth, err := loadAuth(opts.AuthPath)
 	if err != nil {
 		return err
