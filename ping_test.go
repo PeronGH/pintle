@@ -59,7 +59,7 @@ func TestRunPingLoop(t *testing.T) {
 
 		var out bytes.Buffer
 		err := runPingLoop(context.Background(), client, pingOptions{
-			Line:     "ga",
+			Target:   tunnelTarget{Line: "ga"},
 			Host:     "8.8.8.8",
 			Count:    3,
 			Interval: 10 * time.Millisecond,
@@ -91,7 +91,7 @@ func TestRunPingLoop(t *testing.T) {
 
 		var out bytes.Buffer
 		err := runPingLoop(context.Background(), client, pingOptions{
-			Line:     "pa",
+			Target:   tunnelTarget{Line: "pa"},
 			Host:     "192.0.2.1",
 			Count:    1,
 			Interval: 10 * time.Millisecond,

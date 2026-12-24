@@ -12,7 +12,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,26 +26,6 @@ import (
 func dialFakeTarget(_ context.Context, network, address string) (net.Conn, error) {
 	if strings.HasPrefix(address, "fail.invalid:") {
 		return nil, errors.New("rejected")
-	}
-	if network == "udp" {
-		srv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
-		if err != nil {
-			return nil, err
-		}
-		go func() {
-			defer srv.Close()
-			buf := make([]byte, 2048)
-			for {
-				_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
-				n, peer, err := srv.ReadFromUDP(buf)
-				if err != nil {
-					return
-				}
-				reply := fmt.Appendf(nil, "udp[%s]:%s", address, buf[:n])
-				_, _ = srv.WriteToUDP(reply, peer)
-			}
-		}()
-		return net.Dial("udp", srv.LocalAddr().String())
 	}
 	ln, err := net.Listen(network, "127.0.0.1:0")
 	if err != nil {
@@ -95,95 +74,56 @@ func listenSharedTCPUDP(t *testing.T) (net.Listener, *net.UDPConn) {
 	return ln, udpConn
 }
 
-type fakePacketMsg struct {
-	addr    net.Addr
+type echoReply struct {
+	from    net.Addr
 	payload []byte
 }
 
-type fakePacketConn struct {
-	ch        chan fakePacketMsg
-	closed    chan struct{}
-	closeOnce sync.Once
-	mu        sync.Mutex
-	deadline  time.Time
+// echoPacketConn answers each datagram from the address it was sent to.
+type echoPacketConn struct {
+	net.PacketConn
+	replies chan echoReply
+	closed  chan struct{}
+	close   func()
 }
 
-func newFakePacketConn() *fakePacketConn {
-	return &fakePacketConn{
-		ch:     make(chan fakePacketMsg, 16),
-		closed: make(chan struct{}),
-	}
+func listenEchoPacket(context.Context) (net.PacketConn, error) {
+	closed := make(chan struct{})
+	return &echoPacketConn{
+		replies: make(chan echoReply, 16),
+		closed:  closed,
+		close:   sync.OnceFunc(func() { close(closed) }),
+	}, nil
 }
 
-func (c *fakePacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
-	select {
-	case <-c.closed:
-		return 0, net.ErrClosed
-	default:
+func (c *echoPacketConn) WriteTo(b []byte, to net.Addr) (int, error) {
+	if strings.Contains(to.String(), " ") {
+		return 0, errors.New("invalid target")
 	}
-	replyAddr := addr
-	if host, portStr, err := net.SplitHostPort(addr.String()); err == nil {
-		if ip := net.ParseIP(host); ip != nil {
-			if port, err := strconv.Atoi(portStr); err == nil {
-				replyAddr = &net.UDPAddr{IP: ip, Port: port}
-			}
-		}
-	}
-	c.ch <- fakePacketMsg{
-		addr:    replyAddr,
-		payload: fmt.Appendf(nil, "udp[%s]:%s", addr.String(), b),
-	}
+	c.replies <- echoReply{to, fmt.Appendf(nil, "udp[%s]:%s", to, b)}
 	return len(b), nil
 }
 
-func (c *fakePacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
-	c.mu.Lock()
-	dl := c.deadline
-	c.mu.Unlock()
-	var timerC <-chan time.Time
-	if !dl.IsZero() {
-		rem := time.Until(dl)
-		if rem <= 0 {
-			return 0, nil, os.ErrDeadlineExceeded
-		}
-		t := time.NewTimer(rem)
-		defer t.Stop()
-		timerC = t.C
-	}
+func (c *echoPacketConn) ReadFrom(b []byte) (int, net.Addr, error) {
 	select {
-	case msg := <-c.ch:
-		return copy(b, msg.payload), msg.addr, nil
+	case r := <-c.replies:
+		return copy(b, r.payload), r.from, nil
 	case <-c.closed:
 		return 0, nil, net.ErrClosed
-	case <-timerC:
-		return 0, nil, os.ErrDeadlineExceeded
 	}
 }
 
-func (c *fakePacketConn) Close() error {
-	c.closeOnce.Do(func() { close(c.closed) })
-	return nil
-}
-func (c *fakePacketConn) LocalAddr() net.Addr {
-	return &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 10000}
-}
-func (c *fakePacketConn) SetDeadline(t time.Time) error { return c.SetReadDeadline(t) }
-func (c *fakePacketConn) SetReadDeadline(t time.Time) error {
-	c.mu.Lock()
-	c.deadline = t
-	c.mu.Unlock()
-	return nil
-}
-func (c *fakePacketConn) SetWriteDeadline(time.Time) error { return nil }
+func (c *echoPacketConn) Close() error                    { c.close(); return nil }
+func (c *echoPacketConn) SetReadDeadline(time.Time) error { return nil }
 
 func TestMixedProxySocks5AndHTTP(t *testing.T) {
 	ln, udpConn := listenSharedTCPUDP(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	var packetConns atomic.Int32
-	listenPacket := func(context.Context) (net.PacketConn, error) {
+	listenPacket := func(ctx context.Context) (net.PacketConn, error) {
 		packetConns.Add(1)
-		return newFakePacketConn(), nil
+		return listenEchoPacket(ctx)
 	}
 	go func() {
 		done <- serveMixedProxy(ctx, ln, udpConn, dialFakeTarget, listenPacket, log.New(t.Output(), "", 0))
@@ -295,8 +235,11 @@ func TestMixedProxySocks5AndHTTP(t *testing.T) {
 			t.Fatalf("UDP reply payload = %q, want %q", buf[hdrLen:n], want)
 		}
 
-		// Send an IPv4-addressed UDP datagram from the same socket; it should
-		// reuse the same PacketConn rather than opening a second one.
+		// An invalid target must not cost the peer its session, which the next
+		// target shares.
+		if _, err := uc.Write([]byte("\x00\x00\x00\x03\x08bad host\x00\x35x")); err != nil {
+			t.Fatal(err)
+		}
 		ipHdr := []byte{0, 0, 0, 1, 8, 8, 8, 8, 0, 53}
 		if _, err := uc.Write(append(bytes.Clone(ipHdr), "second"...)); err != nil {
 			t.Fatal(err)
@@ -385,7 +328,7 @@ func TestServeForwardTCPAndUDP(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- serveForward(ctx, ln, udpConn, dialFakeTarget, "db.internal:5432", log.New(t.Output(), "", 0))
+		done <- serveForward(ctx, ln, udpConn, dialFakeTarget, listenEchoPacket, "db.internal:5432", log.New(t.Output(), "", 0))
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -436,12 +379,10 @@ func TestServeReturnsWhenOneSocketFails(t *testing.T) {
 	logger := log.New(t.Output(), "", 0)
 	for name, serve := range map[string]func(net.Listener, *net.UDPConn) error{
 		"mixed": func(ln net.Listener, udpConn *net.UDPConn) error {
-			return serveMixedProxy(t.Context(), ln, udpConn, dialFakeTarget, func(context.Context) (net.PacketConn, error) {
-				return newFakePacketConn(), nil
-			}, logger)
+			return serveMixedProxy(t.Context(), ln, udpConn, dialFakeTarget, listenEchoPacket, logger)
 		},
 		"forward": func(ln net.Listener, udpConn *net.UDPConn) error {
-			return serveForward(t.Context(), ln, udpConn, dialFakeTarget, "db.internal:5432", logger)
+			return serveForward(t.Context(), ln, udpConn, dialFakeTarget, listenEchoPacket, "db.internal:5432", logger)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

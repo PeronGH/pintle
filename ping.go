@@ -20,17 +20,13 @@ const (
 )
 
 type pingOptions struct {
-	AuthPath      string
-	Line          string
-	Groups        []string
-	Server        string
-	Host          string
-	Count         int
-	Interval      time.Duration
-	Timeout       time.Duration
-	UpstreamProxy string
-	Verbose       bool
-	Out           io.Writer
+	tunnelOptions
+	Target   tunnelTarget
+	Host     string
+	Count    int
+	Interval time.Duration
+	Timeout  time.Duration
+	Out      io.Writer
 }
 
 func runPing(ctx context.Context, opts pingOptions) error {
@@ -44,23 +40,11 @@ func runPing(ctx context.Context, opts pingOptions) error {
 		return errors.New("timeout must be positive")
 	}
 
-	auth, err := loadAuth(opts.AuthPath)
+	clients, err := newTunnelClients(ctx, opts.tunnelOptions, []tunnelTarget{opts.Target})
 	if err != nil {
 		return err
 	}
-	cc, err := auth.controlClient()
-	if err != nil {
-		return err
-	}
-
-	userAttr, extraInfo, pops, fetchPOPs, err := fetchTunnelConfig(ctx, cc, opts.Line, opts.Groups)
-	if err != nil {
-		return err
-	}
-	client, err := newTunnelClient(auth.Token, userAttr, extraInfo, opts.Line, opts.Groups, opts.Server, opts.UpstreamProxy, opts.Verbose, pops, fetchPOPs)
-	if err != nil {
-		return err
-	}
+	client := clients[0]
 
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
@@ -89,7 +73,7 @@ func runPingLoop(ctx context.Context, conn net.Conn, opts pingOptions) error {
 	_, _ = rand.Read(idBytes[:])
 	id := binary.BigEndian.Uint16(idBytes[:])
 
-	fmt.Fprintf(opts.Out, "PING %s via %s: %d data bytes\n", opts.Host, formatLineLabel(opts.Line, opts.Groups), icmpPayloadSize)
+	fmt.Fprintf(opts.Out, "PING %s via %s: %d data bytes\n", opts.Host, opts.Target, icmpPayloadSize)
 
 	var (
 		mu      sync.Mutex

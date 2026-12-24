@@ -20,11 +20,10 @@ import (
 
 // POP describes a single Yunshu tunnel endpoint returned by the control plane.
 type POP struct {
-	Server   string
-	SNI      string
-	Region   string
-	Cluster  string
-	Priority int
+	Server  string
+	SNI     string
+	Region  string
+	Cluster string
 }
 
 // ConnGroup describes a PA connector group returned by /api/agent/v1/configs/pa_v3.
@@ -33,71 +32,16 @@ type ConnGroup struct {
 	Name    string `json:"name"`
 	Region  string `json:"region"`
 	Type    string `json:"type"`
-	Usage   int    `json:"usage"`
 }
 
-// AppRule describes a domain or IP/CIDR rule with optional port ranges.
-type AppRule struct {
-	List     []string `json:"list"`
-	TCPPorts []string `json:"tcp_ports,omitempty"`
-	UDPPorts []string `json:"udp_ports,omitempty"`
-}
-
-// AppRuleSet groups domain and IP/CIDR rules for an application policy bucket.
-type AppRuleSet struct {
-	Domains []AppRule `json:"domains,omitempty"`
-	IPs     []AppRule `json:"ips,omitempty"`
-}
-
-// NetList holds plain domain and IP/CIDR lists (e.g. ignore_nets).
-type NetList struct {
-	Domains []string `json:"domains,omitempty"`
-	IPs     []string `json:"ips,omitempty"`
-}
-
-// PARules holds Private Access routing and bypass rules.
-type PARules struct {
-	PAApps     AppRuleSet `json:"pa_apps,omitempty"`
-	ACCApps    AppRuleSet `json:"acc_apps,omitempty"`
-	IgnoreNets NetList    `json:"ignore_nets,omitempty"`
-}
-
-// IARules holds Internet Access routing and bypass rules.
-type IARules struct {
-	Domains    []string `json:"domains,omitempty"`
-	IgnoreNets NetList  `json:"ignore_nets,omitempty"`
-}
-
-// GARules holds Global Accelerate routing, bypass, and block rules.
-type GARules struct {
-	DrainageLocation []string   `json:"drainage_location,omitempty"`
-	ACCApps          AppRuleSet `json:"acc_apps,omitempty"`
-	BypassApps       AppRuleSet `json:"bypass_apps,omitempty"`
-	BlockApps        AppRuleSet `json:"block_apps,omitempty"`
-}
-
-// RoutingRules is the combined output of the rules subcommand.
-type RoutingRules struct {
-	PA *PARules `json:"pa,omitempty"`
-	IA *IARules `json:"ia,omitempty"`
-	GA *GARules `json:"ga,omitempty"`
-}
-
-type iaConfig struct {
-	POPs  []POP
-	Rules IARules
-}
-
-type gaConfig struct {
-	POPs  []POP
-	Rules GARules
-}
-
-type paConfig struct {
+// lineConfig is what the control plane returns for one tunnel line.
+type lineConfig struct {
 	POPs       []POP
-	ConnGroups []ConnGroup
-	Rules      PARules
+	ConnGroups []ConnGroup // pa only
+	Rules      any         // routing rules as the control plane sent them
 }
+
+var tunnelLines = []string{"ia", "ga", "pa"}
 
 const (
 	yunshuAppVersion    = "2.3.10.104"
@@ -259,39 +203,66 @@ func (c *controlClient) fetchUserAttr(ctx context.Context) (json.RawMessage, err
 	return attr, err
 }
 
-func (c *controlClient) fetchIAConfig(ctx context.Context) (iaConfig, error) {
+func (c *controlClient) fetchLine(ctx context.Context, line string) (lineConfig, error) {
+	switch line {
+	case "ia":
+		return c.fetchIA(ctx)
+	case "ga":
+		return c.fetchGA(ctx)
+	default:
+		return c.fetchPA(ctx)
+	}
+}
+
+// fetchLines returns the configs that could be fetched along with any errors.
+func (c *controlClient) fetchLines(ctx context.Context, lines []string) (map[string]lineConfig, error) {
+	var (
+		mu      sync.Mutex
+		wg      sync.WaitGroup
+		configs = make(map[string]lineConfig, len(lines))
+		errs    []error
+	)
+	for _, line := range lines {
+		wg.Go(func() {
+			cfg, err := c.fetchLine(ctx, line)
+			mu.Lock()
+			defer mu.Unlock()
+			if err != nil {
+				errs = append(errs, err)
+				return
+			}
+			configs[line] = cfg
+		})
+	}
+	wg.Wait()
+	return configs, errors.Join(errs...)
+}
+
+func (c *controlClient) fetchIA(ctx context.Context) (lineConfig, error) {
+	type rules struct {
+		RedirectNets json.RawMessage `json:"redirect_nets,omitempty"`
+		IgnoreNets   json.RawMessage `json:"ignore_nets,omitempty"`
+	}
 	type config struct {
 		L1ProxyServers []struct {
 			Host string `json:"host"`
 		} `json:"l1_proxy_servers"`
-		RedirectNets []struct {
-			Domains []string `json:"domains"`
-		} `json:"redirect_nets"`
-		IgnoreNets NetList `json:"ignore_nets"`
+		rules
 	}
 	cfg, err := callAPI[config](ctx, c, http.MethodGet, "/api/agent/v1/configs/ia", nil)
 	if err != nil {
-		return iaConfig{}, err
+		return lineConfig{}, err
 	}
-	var out iaConfig
+	out := lineConfig{Rules: cfg.rules}
 	for _, s := range cfg.L1ProxyServers {
 		if h := strings.TrimSpace(s.Host); h != "" {
 			out.POPs = append(out.POPs, POP{Server: h})
 		}
 	}
-	for _, net := range cfg.RedirectNets {
-		out.Rules.Domains = append(out.Rules.Domains, net.Domains...)
-	}
-	out.Rules.IgnoreNets = cfg.IgnoreNets
 	return out, nil
 }
 
-func (c *controlClient) fetchIAPOPs(ctx context.Context) ([]POP, error) {
-	cfg, err := c.fetchIAConfig(ctx)
-	return cfg.POPs, err
-}
-
-func (c *controlClient) fetchGAConfig(ctx context.Context) (gaConfig, error) {
+func (c *controlClient) fetchGA(ctx context.Context) (lineConfig, error) {
 	type gaCluster struct {
 		Priority int `json:"priority"`
 		POPs     []struct {
@@ -300,48 +271,36 @@ func (c *controlClient) fetchGAConfig(ctx context.Context) (gaConfig, error) {
 			Region string `json:"region"`
 		} `json:"pops"`
 	}
+	type rules struct {
+		GlobalAccelerateConfig json.RawMessage `json:"global_accelerate_config,omitempty"`
+		ACCApps                json.RawMessage `json:"acc_apps,omitempty"`
+		BypassApps             json.RawMessage `json:"bypass_apps,omitempty"`
+		BlockApps              json.RawMessage `json:"block_apps,omitempty"`
+	}
 	type config struct {
-		GlobalAccelerateConfig struct {
-			DrainageLocation []string `json:"drainage_location"`
-		} `json:"global_accelerate_config"`
 		GAClusters []gaCluster `json:"ga_clusters"`
-		ACCApps    AppRuleSet  `json:"acc_apps"`
-		BypassApps AppRuleSet  `json:"bypass_apps"`
-		BlockApps  AppRuleSet  `json:"block_apps"`
+		rules
 	}
 	cfg, err := callAPI[config](ctx, c, http.MethodGet, "/api/agent/v1/configs/ia_ga_config", nil)
 	if err != nil {
-		return gaConfig{}, err
+		return lineConfig{}, err
 	}
-	clusters := cfg.GAClusters
-	slices.SortStableFunc(clusters, func(a, b gaCluster) int {
+	slices.SortStableFunc(cfg.GAClusters, func(a, b gaCluster) int {
 		return cmp.Compare(b.Priority, a.Priority)
 	})
-	var out gaConfig
-	for _, cl := range clusters {
+	out := lineConfig{Rules: cfg.rules}
+	for _, cl := range cfg.GAClusters {
 		for _, p := range cl.POPs {
 			if h := strings.TrimSpace(p.Server); h != "" {
 				out.POPs = append(out.POPs, POP{
-					Server:   h,
-					SNI:      strings.TrimSpace(p.SNI),
-					Region:   strings.TrimSpace(p.Region),
-					Priority: cl.Priority,
+					Server: h,
+					SNI:    strings.TrimSpace(p.SNI),
+					Region: strings.TrimSpace(p.Region),
 				})
 			}
 		}
 	}
-	out.Rules = GARules{
-		DrainageLocation: cfg.GlobalAccelerateConfig.DrainageLocation,
-		ACCApps:          cfg.ACCApps,
-		BypassApps:       cfg.BypassApps,
-		BlockApps:        cfg.BlockApps,
-	}
 	return out, nil
-}
-
-func (c *controlClient) fetchGAPOPs(ctx context.Context) ([]POP, error) {
-	cfg, err := c.fetchGAConfig(ctx)
-	return cfg.POPs, err
 }
 
 type popCluster struct {
@@ -354,141 +313,66 @@ type popCluster struct {
 	} `json:"servers"`
 }
 
-func (c *controlClient) fetchPAConfig(ctx context.Context) (paConfig, error) {
+func (c *controlClient) fetchPA(ctx context.Context) (lineConfig, error) {
+	type rules struct {
+		RedirectNets json.RawMessage `json:"redirect_nets,omitempty"`
+		IgnoreNets   json.RawMessage `json:"ignore_nets,omitempty"`
+	}
 	type config struct {
 		DefaultConfig struct {
-			POPClusters  []popCluster `json:"pop_clusters"`
-			ConnGroups   []ConnGroup  `json:"conn_groups"`
-			RedirectNets struct {
-				PAApps  AppRuleSet `json:"pa_apps"`
-				ACCApps AppRuleSet `json:"acc_apps"`
-			} `json:"redirect_nets"`
-			IgnoreNets NetList `json:"ignore_nets"`
+			POPClusters []popCluster `json:"pop_clusters"`
+			ConnGroups  []ConnGroup  `json:"conn_groups"`
+			rules
 		} `json:"default_config"`
 	}
-	cfg, err := callAPI[config](ctx, c, http.MethodPost, "/api/agent/v1/configs/pa_v3", nil)
+	resp, err := callAPI[config](ctx, c, http.MethodPost, "/api/agent/v1/configs/pa_v3", nil)
 	if err != nil {
-		return paConfig{}, err
+		return lineConfig{}, err
 	}
-	dc := cfg.DefaultConfig
-	clusters := dc.POPClusters
-	slices.SortStableFunc(clusters, func(a, b popCluster) int {
+	cfg := resp.DefaultConfig
+	slices.SortStableFunc(cfg.POPClusters, func(a, b popCluster) int {
 		return cmp.Compare(b.Priority, a.Priority)
 	})
-	var out paConfig
-	for _, cl := range clusters {
+	out := lineConfig{ConnGroups: cfg.ConnGroups, Rules: cfg.rules}
+	for _, cl := range cfg.POPClusters {
 		for _, s := range cl.Servers {
 			if h := strings.TrimSpace(s.Host); h != "" {
 				out.POPs = append(out.POPs, POP{
-					Server:   h,
-					SNI:      strings.TrimSpace(s.SNI),
-					Region:   strings.TrimSpace(s.Region),
-					Cluster:  strings.TrimSpace(cl.Name),
-					Priority: cl.Priority,
+					Server:  h,
+					SNI:     strings.TrimSpace(s.SNI),
+					Region:  strings.TrimSpace(s.Region),
+					Cluster: strings.TrimSpace(cl.Name),
 				})
 			}
 		}
 	}
-	out.ConnGroups = dc.ConnGroups
-	out.Rules = PARules{
-		PAApps:     dc.RedirectNets.PAApps,
-		ACCApps:    dc.RedirectNets.ACCApps,
-		IgnoreNets: dc.IgnoreNets,
-	}
 	return out, nil
 }
 
-func (c *controlClient) fetchPAPOPs(ctx context.Context) ([]POP, error) {
-	cfg, err := c.fetchPAConfig(ctx)
-	return cfg.POPs, err
-}
-
-func (c *controlClient) popFetcher(line string) func(context.Context) ([]POP, error) {
-	switch line {
-	case "ia":
-		return c.fetchIAPOPs
-	case "ga":
-		return c.fetchGAPOPs
-	default:
-		return c.fetchPAPOPs
-	}
-}
-
-func (c *controlClient) fetchRoutingRules(ctx context.Context, line string) (*RoutingRules, error) {
-	var (
-		out            RoutingRules
-		iaErr, gaErr   error
-		paErr          error
-		wg             sync.WaitGroup
-		wantPA, wantIA = line == "" || line == "pa", line == "" || line == "ia"
-		wantGA         = line == "" || line == "ga"
-	)
-	if wantPA {
-		wg.Go(func() {
-			var cfg paConfig
-			if cfg, paErr = c.fetchPAConfig(ctx); paErr == nil {
-				out.PA = &cfg.Rules
-			}
-		})
-	}
-	if wantIA {
-		wg.Go(func() {
-			var cfg iaConfig
-			if cfg, iaErr = c.fetchIAConfig(ctx); iaErr == nil {
-				out.IA = &cfg.Rules
-			}
-		})
-	}
-	if wantGA {
-		wg.Go(func() {
-			var cfg gaConfig
-			if cfg, gaErr = c.fetchGAConfig(ctx); gaErr == nil {
-				out.GA = &cfg.Rules
-			}
-		})
-	}
-	wg.Wait()
-	if err := errors.Join(paErr, iaErr, gaErr); err != nil {
-		return nil, err
-	}
-	return &out, nil
-}
-
-// resolveConnGroups resolves requested PA connection group names or IDs against
-// the control plane's conn_groups list and encodes the extra_info JSON payload.
-func resolveConnGroups(requested []string, available []ConnGroup) (json.RawMessage, error) {
-	if len(requested) == 0 {
+// connGroupsExtraInfo encodes the extra_info payload selecting the comma-separated
+// PA connection group names or IDs in requested.
+func connGroupsExtraInfo(requested string, available []ConnGroup) (json.RawMessage, error) {
+	if requested == "" {
 		return nil, nil
 	}
-	ids := make([]string, 0, len(requested))
-	seen := make(map[string]struct{}, len(requested))
-	for _, req := range requested {
-		var matched string
-		for _, g := range available {
-			if g.GroupID == req || g.Name == req {
-				matched = g.GroupID
-				break
-			}
-		}
-		if matched == "" {
-			names := make([]string, 0, len(available))
-			for _, g := range available {
-				names = append(names, g.Name)
+	var ids []string
+	for req := range strings.SplitSeq(requested, ",") {
+		i := slices.IndexFunc(available, func(g ConnGroup) bool { return g.GroupID == req || g.Name == req })
+		if i < 0 {
+			names := make([]string, len(available))
+			for i, g := range available {
+				names[i] = g.Name
 			}
 			return nil, fmt.Errorf("unknown PA connection group %q (available: %s)", req, strings.Join(names, ", "))
 		}
-		if _, dup := seen[matched]; !dup {
-			seen[matched] = struct{}{}
-			ids = append(ids, matched)
+		if id := available[i].GroupID; !slices.Contains(ids, id) {
+			ids = append(ids, id)
 		}
 	}
-	return json.Marshal(struct {
-		BypassAdvPolicy bool     `json:"bypass_adv_policy"`
-		PAConnGroups    []string `json:"pa_conn_groups"`
-		ACCConnGroups   []string `json:"acc_conn_groups"`
-	}{
-		PAConnGroups:  ids,
-		ACCConnGroups: []string{},
+	return json.Marshal(map[string]any{
+		"bypass_adv_policy": false,
+		"pa_conn_groups":    ids,
+		"acc_conn_groups":   []string{},
 	})
 }
 

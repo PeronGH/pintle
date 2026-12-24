@@ -21,7 +21,7 @@ go build -o yunshu .
 # List available IA, GA, and PA POP servers and PA connection groups
 ./yunshu servers
 
-# Fetch routing and bypass rules (pa, ia, ga, or all)
+# Fetch routing and bypass rules, for all lines or only the given ones
 ./yunshu rules
 ./yunshu rules pa
 

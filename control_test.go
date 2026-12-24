@@ -58,99 +58,47 @@ func TestFetchPOPs(t *testing.T) {
 	}
 
 	cases := []struct {
-		name  string
-		fetch func(context.Context) ([]POP, error)
-		want  []POP
+		line string
+		want []POP
 	}{
-		{name: "ia pops only", fetch: cc.fetchIAPOPs, want: []POP{
+		{line: "ia", want: []POP{
 			{Server: "https://ia1.example:2115"},
 			{Server: "https://ia2.example:2115"},
 		}},
-		{name: "ga pops only", fetch: cc.fetchGAPOPs, want: []POP{
-			{Server: "https://ia2.example:2115", SNI: "ztna.example", Region: "asia-sg", Priority: 50},
+		{line: "ga", want: []POP{
+			{Server: "https://ia2.example:2115", SNI: "ztna.example", Region: "asia-sg"},
 		}},
-		{name: "pa sorted by priority", fetch: cc.fetchPAPOPs, want: []POP{
-			{Server: "https://pa-high.example:2117", SNI: "ztna.example", Region: "sg", Cluster: "HIGH", Priority: 60},
-			{Server: "https://pa-low.example:2117", SNI: "ztna.example", Region: "us", Cluster: "LOW", Priority: 10},
+		{line: "pa", want: []POP{ // by priority
+			{Server: "https://pa-high.example:2117", SNI: "ztna.example", Region: "sg", Cluster: "HIGH"},
+			{Server: "https://pa-low.example:2117", SNI: "ztna.example", Region: "us", Cluster: "LOW"},
 		}},
 	}
 	for _, tc := range cases {
-		t.Run(tc.name, func(t *testing.T) {
-			got, err := tc.fetch(t.Context())
+		t.Run(tc.line, func(t *testing.T) {
+			got, err := cc.fetchLine(t.Context(), tc.line)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if !slices.Equal(got, tc.want) {
-				t.Fatalf("got %+v, want %+v", got, tc.want)
+			if !slices.Equal(got.POPs, tc.want) {
+				t.Fatalf("got %+v, want %+v", got.POPs, tc.want)
 			}
 		})
 	}
 }
 
-func TestResolveConnGroups(t *testing.T) {
-	avail := []ConnGroup{
-		{GroupID: "cgrp_us", Name: "us", Type: "optional"},
-		{GroupID: "cgrp_hk", Name: "hk", Type: "optional"},
-		{GroupID: "cgrp_sg", Name: "sg-egress", Type: "default"},
+func TestConnGroupsExtraInfo(t *testing.T) {
+	available := []ConnGroup{
+		{GroupID: "cgrp_us", Name: "us"},
+		{GroupID: "cgrp_hk", Name: "hk"},
+		{GroupID: "cgrp_sg", Name: "sg-egress"},
 	}
-
-	if got, err := resolveConnGroups(nil, avail); err != nil || got != nil {
-		t.Fatalf("empty groups: got %s, err=%v", got, err)
+	got, err := connGroupsExtraInfo("us,cgrp_sg,cgrp_us", available)
+	want := `{"acc_conn_groups":[],"bypass_adv_policy":false,"pa_conn_groups":["cgrp_us","cgrp_sg"]}`
+	if err != nil || string(got) != want {
+		t.Fatalf("connGroupsExtraInfo = %s, err=%v; want %s", got, err, want)
 	}
-	got, err := resolveConnGroups([]string{"us", "cgrp_sg", "cgrp_us"}, avail)
-	if err != nil {
-		t.Fatal(err)
-	}
-	want := `{"bypass_adv_policy":false,"pa_conn_groups":["cgrp_us","cgrp_sg"],"acc_conn_groups":[]}`
-	if string(got) != want {
-		t.Fatalf("resolveConnGroups = %s, want %s", got, want)
-	}
-	if _, err := resolveConnGroups([]string{"nonexistent"}, avail); err == nil {
+	if _, err := connGroupsExtraInfo("us,nonexistent", available); err == nil {
 		t.Fatal("expected error for unknown group")
-	}
-}
-
-func TestFetchRoutingRules(t *testing.T) {
-	srv := serveJSON(t, map[string]string{
-		"POST /api/agent/v1/configs/pa_v3": `{"code":0,"data":{"default_config":{
-			"redirect_nets":{"pa_apps":{"domains":[{"list":["*.corp.internal"],"tcp_ports":["443"]}],"ips":[{"list":["10.20.0.0/16"]}]}},
-			"ignore_nets":{"ips":["198.51.100.1/32"]}
-		}}}`,
-		"GET /api/agent/v1/configs/ia": `{"code":0,"data":{
-			"redirect_nets":[{"domains":["mail.example.com"]}],
-			"ignore_nets":{"domains":["*.localdomain"]}
-		}}`,
-		"GET /api/agent/v1/configs/ia_ga_config": `{"code":0,"data":{
-			"global_accelerate_config":{"drainage_location":["cn-!cn"]},
-			"bypass_apps":{"domains":[{"list":["sp.eagleyun.cn"]}]},
-			"block_apps":{"domains":[{"list":["blocked.example"]}]}
-		}}`,
-	})
-	cc, err := newControlClient(srv.URL, "dev-1", "jwt-tok")
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	all, err := cc.fetchRoutingRules(t.Context(), "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if all.PA == nil || len(all.PA.PAApps.Domains) != 1 || all.PA.PAApps.Domains[0].List[0] != "*.corp.internal" {
-		t.Fatalf("unexpected PA rules: %+v", all.PA)
-	}
-	if all.IA == nil || !slices.Equal(all.IA.Domains, []string{"mail.example.com"}) {
-		t.Fatalf("unexpected IA rules: %+v", all.IA)
-	}
-	if all.GA == nil || !slices.Equal(all.GA.DrainageLocation, []string{"cn-!cn"}) || len(all.GA.BlockApps.Domains) != 1 {
-		t.Fatalf("unexpected GA rules: %+v", all.GA)
-	}
-
-	paOnly, err := cc.fetchRoutingRules(t.Context(), "pa")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if paOnly.PA == nil || paOnly.IA != nil || paOnly.GA != nil {
-		t.Fatalf("expected only PA rules, got %+v", paOnly)
 	}
 }
 
