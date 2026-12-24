@@ -1,6 +1,6 @@
 # yunshu
 
-Lightweight CLI client for EagleCloud Yunshu Chisel-derived POP tunnels, exposing a local mixed SOCKS5 + HTTP (`CONNECT` and plain HTTP) proxy over [`github.com/PeronGH/chisel`](https://github.com/PeronGH/chisel).
+Lightweight CLI client for EagleCloud Yunshu Chisel-derived POP tunnels, exposing a local mixed SOCKS5 (TCP + UDP) + HTTP (`CONNECT` and plain HTTP) proxy, direct TCP+UDP forwarding, and ICMPv4 `ping` over [`github.com/PeronGH/chisel`](https://github.com/PeronGH/chisel).
 
 ## Usage
 
@@ -10,9 +10,13 @@ go build -o yunshu .
 # Authenticate via browser SSO and write ./yunshu-auth.json (mode 0600)
 ./yunshu login --server https://ztna.example.com:8443 --corp acme
 
-# Listen on one or more local ports (<listen>=<line>[@<server>][/<remote>])
+# Listen on one or more local ports (TCP and UDP on each port: <listen>=<line>[@<server>][/<remote>])
 ./yunshu listen 1080=ga 1081=pa
 ./yunshu listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443
+
+# Send ICMPv4 echo requests through a POP tunnel
+./yunshu ping ga 8.8.8.8 -c 4
+./yunshu ping pa app.internal
 
 # List available IA/GA and PA POP servers
 ./yunshu servers
@@ -23,7 +27,7 @@ go build -o yunshu .
 
 Re-running `./yunshu login` keeps the saved session if it is still valid; otherwise, or with `--force`, it starts a new SSO login reusing the saved `control_server`, `corp_code`, `source_id`, and `device_id`.
 
-Bare ports bind to `127.0.0.1`; omitting `/<remote>` exposes a mixed SOCKS5 + HTTP proxy on the same port:
+Bare ports bind to `127.0.0.1` on both TCP and UDP. Omitting `/<remote>` exposes a mixed SOCKS5 (`CONNECT` and `UDP ASSOCIATE`) + HTTP proxy on the same port:
 
 ```bash
 curl --socks5-hostname 127.0.0.1:1080 https://example.com/

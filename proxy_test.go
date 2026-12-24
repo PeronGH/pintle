@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,26 @@ import (
 func dialFakeTarget(_ context.Context, network, address string) (net.Conn, error) {
 	if strings.HasPrefix(address, "fail.invalid:") {
 		return nil, errors.New("rejected")
+	}
+	if network == "udp" {
+		srv, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+		if err != nil {
+			return nil, err
+		}
+		go func() {
+			defer srv.Close()
+			buf := make([]byte, 2048)
+			for {
+				_ = srv.SetReadDeadline(time.Now().Add(2 * time.Second))
+				n, peer, err := srv.ReadFromUDP(buf)
+				if err != nil {
+					return
+				}
+				reply := fmt.Appendf(nil, "udp[%s]:%s", address, buf[:n])
+				_, _ = srv.WriteToUDP(reply, peer)
+			}
+		}()
+		return net.Dial("udp", srv.LocalAddr().String())
 	}
 	ln, err := net.Listen(network, "127.0.0.1:0")
 	if err != nil {
@@ -56,14 +77,26 @@ func serveFakeTarget(c net.Conn, address string) {
 	_, _ = fmt.Fprintf(c, "tunnel[%s]:%s", address, payload)
 }
 
-func TestMixedProxySocks5AndHTTP(t *testing.T) {
+func listenSharedTCPUDP(t *testing.T) (net.Listener, *net.UDPConn) {
+	t.Helper()
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
+	tcpAddr := ln.Addr().(*net.TCPAddr)
+	udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: tcpAddr.IP, Port: tcpAddr.Port})
+	if err != nil {
+		_ = ln.Close()
+		t.Fatal(err)
+	}
+	return ln, udpConn
+}
+
+func TestMixedProxySocks5AndHTTP(t *testing.T) {
+	ln, udpConn := listenSharedTCPUDP(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	go func() { done <- serveMixedProxy(ctx, ln, dialFakeTarget, log.New(t.Output(), "", 0)) }()
+	go func() { done <- serveMixedProxy(ctx, ln, udpConn, dialFakeTarget, log.New(t.Output(), "", 0)) }()
 	t.Cleanup(func() {
 		cancel()
 		if err := <-done; err != nil {
@@ -101,6 +134,74 @@ func TestMixedProxySocks5AndHTTP(t *testing.T) {
 		}
 		if want := "tunnel[app.internal:443]:ping"; string(got) != want {
 			t.Fatalf("got %q, want %q", string(got), want)
+		}
+	})
+
+	t.Run("SOCKS5 UDP associate on shared port", func(t *testing.T) {
+		// Unassociated UDP datagram should be ignored.
+		unassoc, err := net.DialTimeout("udp", mixedAddr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer unassoc.Close()
+		var pkt bytes.Buffer
+		pkt.Write([]byte{0, 0, 0, 1, 8, 8, 8, 8, 0, 53})
+		pkt.WriteString("unassoc")
+		_, _ = unassoc.Write(pkt.Bytes())
+		_ = unassoc.SetReadDeadline(time.Now().Add(80 * time.Millisecond))
+		buf := make([]byte, 256)
+		if n, err := unassoc.Read(buf); err == nil {
+			t.Fatalf("expected unassociated UDP to be dropped, got %q", buf[:n])
+		}
+
+		// Establish SOCKS5 UDP ASSOCIATE over TCP.
+		ctrl, err := net.DialTimeout("tcp", mixedAddr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer ctrl.Close()
+		_, _ = ctrl.Write([]byte{5, 1, 0})
+		var m [2]byte
+		if _, err := io.ReadFull(ctrl, m[:]); err != nil || m != [2]byte{5, 0} {
+			t.Fatalf("method reply: %v %v", m, err)
+		}
+		_, _ = ctrl.Write([]byte{5, 3, 0, 1, 0, 0, 0, 0, 0, 0})
+		var rep [10]byte
+		if _, err := io.ReadFull(ctrl, rep[:]); err != nil || rep[1] != 0 || rep[3] != 1 {
+			t.Fatalf("udp associate reply: %v %v", rep, err)
+		}
+		bndAddr := net.JoinHostPort(net.IP(rep[4:8]).String(), strconv.Itoa(int(binary.BigEndian.Uint16(rep[8:10]))))
+		if bndAddr != mixedAddr {
+			t.Fatalf("BND addr = %q, want shared %q", bndAddr, mixedAddr)
+		}
+
+		uc, err := net.DialTimeout("udp", bndAddr, 2*time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer uc.Close()
+
+		// Send domain-addressed UDP datagram.
+		var dgram bytes.Buffer
+		host := "dns.google"
+		dgram.Write([]byte{0, 0, 0, 3, byte(len(host))})
+		dgram.WriteString(host)
+		_ = binary.Write(&dgram, binary.BigEndian, uint16(53))
+		hdrLen := dgram.Len()
+		dgram.WriteString("query")
+		if _, err := uc.Write(dgram.Bytes()); err != nil {
+			t.Fatal(err)
+		}
+		_ = uc.SetReadDeadline(time.Now().Add(2 * time.Second))
+		n, err := uc.Read(buf)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !bytes.Equal(buf[:hdrLen], dgram.Bytes()[:hdrLen]) {
+			t.Fatalf("SOCKS5 UDP reply header mismatch: got %x, want %x", buf[:hdrLen], dgram.Bytes()[:hdrLen])
+		}
+		if want := "udp[dns.google:53]:query"; string(buf[hdrLen:n]) != want {
+			t.Fatalf("UDP reply payload = %q, want %q", buf[hdrLen:n], want)
 		}
 	})
 
@@ -167,15 +268,12 @@ func TestMixedProxySocks5AndHTTP(t *testing.T) {
 	})
 }
 
-func TestServeTCPForward(t *testing.T) {
-	ln, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+func TestServeForwardTCPAndUDP(t *testing.T) {
+	ln, udpConn := listenSharedTCPUDP(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- serveTCPForward(ctx, ln, dialFakeTarget, "db.internal:5432", log.New(t.Output(), "", 0))
+		done <- serveForward(ctx, ln, udpConn, dialFakeTarget, "db.internal:5432", log.New(t.Output(), "", 0))
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -184,7 +282,10 @@ func TestServeTCPForward(t *testing.T) {
 		}
 	})
 
-	c, err := net.DialTimeout("tcp", ln.Addr().String(), 2*time.Second)
+	addr := ln.Addr().String()
+
+	// TCP forward on the shared port.
+	c, err := net.DialTimeout("tcp", addr, 2*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -196,6 +297,25 @@ func TestServeTCPForward(t *testing.T) {
 		t.Fatal(err)
 	}
 	if want := "tunnel[db.internal:5432]:hello"; string(got) != want {
-		t.Fatalf("got %q, want %q", string(got), want)
+		t.Fatalf("tcp got %q, want %q", string(got), want)
+	}
+
+	// UDP forward on the same shared port.
+	uc, err := net.DialTimeout("udp", addr, 2*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer uc.Close()
+	if _, err := uc.Write([]byte("dgram")); err != nil {
+		t.Fatal(err)
+	}
+	_ = uc.SetReadDeadline(time.Now().Add(2 * time.Second))
+	buf := make([]byte, 256)
+	n, err := uc.Read(buf)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "udp[db.internal:5432]:dgram"; string(buf[:n]) != want {
+		t.Fatalf("udp got %q, want %q", buf[:n], want)
 	}
 }
