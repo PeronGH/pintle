@@ -1,4 +1,4 @@
-module github.com/PeronGH/yunshu
+module github.com/PeronGH/pintle
 
 go 1.27.5
 

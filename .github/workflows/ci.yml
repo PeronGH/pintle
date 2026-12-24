@@ -43,7 +43,7 @@ jobs:
           for target in {linux,darwin,windows}/{amd64,arm64}; do
             export GOOS=${target%/*} GOARCH=${target#*/}
             # Output outside the checkout, or the version is stamped as dirty.
-            go build -ldflags='-s -w' -o "$RUNNER_TEMP/dist/yunshu-$GOOS-$GOARCH$(go env GOEXE)" .
+            go build -ldflags='-s -w' -o "$RUNNER_TEMP/dist/pintle-$GOOS-$GOARCH$(go env GOEXE)" .
           done
       - name: Publish
         env:

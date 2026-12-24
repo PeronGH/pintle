@@ -30,7 +30,7 @@ go.work.sum
 .env
 
 # Local credentials
-yunshu-auth.json
+pintle-auth.json
 
 # Editor/IDE
 # .idea/

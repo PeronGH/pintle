@@ -8,7 +8,7 @@ import (
 	"path/filepath"
 )
 
-const defaultAuthFile = "yunshu-auth.json"
+const defaultAuthFile = "pintle-auth.json"
 
 // Auth holds the persisted login credentials.
 type Auth struct {
@@ -22,7 +22,7 @@ type Auth struct {
 func loadAuth(path string) (*Auth, error) {
 	data, err := os.ReadFile(path)
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("%w (run \"yunshu login\" first)", err)
+		return nil, fmt.Errorf("%w (run \"pintle login\" first)", err)
 	}
 	if err != nil {
 		return nil, err
@@ -44,7 +44,7 @@ func saveAuth(path string, a *Auth) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	tmp, err := os.CreateTemp(dir, ".yunshu-auth-*.tmp")
+	tmp, err := os.CreateTemp(dir, ".pintle-auth-*.tmp")
 	if err != nil {
 		return err
 	}

@@ -36,8 +36,8 @@ func newRootCmd() *cobra.Command {
 	var authPath string
 
 	rootCmd := &cobra.Command{
-		Use:           "yunshu",
-		Short:         "EagleCloud Yunshu CLI client and mixed SOCKS5/HTTP proxy",
+		Use:           "pintle",
+		Short:         "Unofficial EagleCloud Yunshu CLI client and mixed SOCKS5/HTTP proxy",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 	}
@@ -63,9 +63,9 @@ Each argument has the form <listen>=<line>[:<groups>][@<server>][/<remote>]:
   <remote>  optional host:port for direct TCP+UDP forwarding (omit for mixed SOCKS5+HTTP proxy with UDP associate)
 
 Listeners sharing the same <line>, <groups>, and <server> reuse a single tunnel.`,
-		Example: `  yunshu listen 1080=ga 1081=pa
-  yunshu listen 1081=pa 1082=pa:us 1083=pa:hk
-  yunshu listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443`,
+		Example: `  pintle listen 1080=ga 1081=pa
+  pintle listen 1081=pa 1082=pa:us 1083=pa:hk
+  pintle listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			specs, err := parseListenSpecs(args)
@@ -89,9 +89,9 @@ func newPingCmd(authPath *string) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "ping <line>[:<groups>][@<server>] <host>",
 		Short: "Send ICMPv4 echo requests through a Yunshu POP tunnel",
-		Example: `  yunshu ping ga 8.8.8.8
-  yunshu ping pa app.internal -c 4
-  yunshu ping ia@198.51.100.10:2115 dns.google`,
+		Example: `  pintle ping ga 8.8.8.8
+  pintle ping pa app.internal -c 4
+  pintle ping ia@198.51.100.10:2115 dns.google`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			target, err := parseTunnelTarget(args[0])
