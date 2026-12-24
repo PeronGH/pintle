@@ -2,7 +2,7 @@ module github.com/PeronGH/yunshu
 
 go 1.27.5
 
-replace github.com/jpillora/chisel => github.com/PeronGH/chisel v0.0.0-20261224090402-01a763d9bd7a
+replace github.com/jpillora/chisel => github.com/PeronGH/chisel v0.0.0-20261224092836-e7226db26521
 
 require (
 	github.com/jpillora/chisel v1.13.1
