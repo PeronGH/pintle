@@ -71,6 +71,9 @@ func runPing(ctx context.Context, opts pingOptions) error {
 		_ = client.Wait()
 	}()
 
+	if !client.Ready(runCtx) {
+		return errors.New("tunnel not connected")
+	}
 	conn, err := client.DialContext(runCtx, "icmp4", opts.Host)
 	if err != nil {
 		return err

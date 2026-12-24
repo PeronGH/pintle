@@ -319,3 +319,23 @@ func TestServeForwardTCPAndUDP(t *testing.T) {
 		t.Fatalf("udp got %q, want %q", buf[:n], want)
 	}
 }
+
+func TestServeReturnsWhenOneSocketFails(t *testing.T) {
+	logger := log.New(t.Output(), "", 0)
+	for name, serve := range map[string]func(net.Listener, *net.UDPConn) error{
+		"mixed": func(ln net.Listener, udpConn *net.UDPConn) error {
+			return serveMixedProxy(t.Context(), ln, udpConn, dialFakeTarget, logger)
+		},
+		"forward": func(ln net.Listener, udpConn *net.UDPConn) error {
+			return serveForward(t.Context(), ln, udpConn, dialFakeTarget, "db.internal:5432", logger)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ln, udpConn := listenSharedTCPUDP(t)
+			_ = udpConn.Close()
+			if err := serve(ln, udpConn); err == nil {
+				t.Fatal("expected the UDP read error")
+			}
+		})
+	}
+}
