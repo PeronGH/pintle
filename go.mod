@@ -2,10 +2,8 @@ module github.com/PeronGH/yunshu
 
 go 1.27.5
 
-replace github.com/jpillora/chisel => github.com/PeronGH/chisel v0.0.0-20261224092836-e7226db26521
-
 require (
-	github.com/jpillora/chisel v1.13.1
+	github.com/PeronGH/chisel v0.0.0-20261224101959-2b2e4fb551d4
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/sync v0.25.0
 )

@@ -4,32 +4,32 @@ Lightweight CLI client for EagleCloud Yunshu Chisel-derived POP tunnels, exposin
 
 ## Usage
 
-Download a binary from the [latest release](https://github.com/PeronGH/yunshu/releases/latest), or build one with `go build -o yunshu .`. Every push to `main` is released.
+Install with `go install github.com/PeronGH/yunshu@latest`, or download a binary from the [latest release](https://github.com/PeronGH/yunshu/releases/latest). Every push to `main` is released.
 
 ```bash
 # Authenticate via browser SSO and write ./yunshu-auth.json (mode 0600)
-./yunshu login --server https://ztna.example.com:8443 --corp acme
+yunshu login --server https://ztna.example.com:8443 --corp acme
 
 # Listen on one or more local ports (TCP and UDP on each port: <listen>=<line>[:<groups>][@<server>][/<remote>])
-./yunshu listen 1080=ga 1081=pa 1082=pa:us
-./yunshu listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443
+yunshu listen 1080=ga 1081=pa 1082=pa:us
+yunshu listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443
 
 # Send ICMPv4 echo requests through a POP tunnel
-./yunshu ping ga 8.8.8.8 -c 4
-./yunshu ping pa:us app.internal
+yunshu ping ga 8.8.8.8 -c 4
+yunshu ping pa:us app.internal
 
 # List available IA, GA, and PA POP servers and PA connection groups
-./yunshu servers
+yunshu servers
 
 # Fetch routing and bypass rules, for all lines or only the given ones
-./yunshu rules
-./yunshu rules pa
+yunshu rules
+yunshu rules pa
 
 # Fetch 802.1X (NAC) wired and Wi-Fi connection profiles
-./yunshu nac
+yunshu nac
 ```
 
-Re-running `./yunshu login` keeps the saved session if it is still valid; otherwise, or with `--force`, it starts a new SSO login reusing the saved `control_server`, `corp_code`, `source_id`, and `device_id`.
+Re-running `yunshu login` keeps the saved session if it is still valid; otherwise, or with `--force`, it starts a new SSO login reusing the saved `control_server`, `corp_code`, `source_id`, and `device_id`.
 
 Bare ports bind to `127.0.0.1` on both TCP and UDP. Omitting `/<remote>` exposes a mixed SOCKS5 (`CONNECT` and `UDP ASSOCIATE`) + HTTP proxy on the same port:
 

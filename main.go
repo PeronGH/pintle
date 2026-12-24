@@ -18,7 +18,7 @@ import (
 	"text/tabwriter"
 	"time"
 
-	chclient "github.com/jpillora/chisel/client"
+	chclient "github.com/PeronGH/chisel/client"
 	"github.com/spf13/cobra"
 	"golang.org/x/sync/errgroup"
 )

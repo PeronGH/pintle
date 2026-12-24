@@ -19,7 +19,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/jpillora/chisel/share/cnet"
+	"github.com/PeronGH/chisel/share/cnet"
 )
 
 // dialFakeTarget connects to a target that echoes the exact address requested.
