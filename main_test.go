@@ -1,7 +1,7 @@
 package main
 
 import (
-	"slices"
+	"reflect"
 	"testing"
 )
 
@@ -10,8 +10,9 @@ func TestParseListenSpecs(t *testing.T) {
 		"1080=ga",
 		"0.0.0.0:1081=ga@198.51.100.10:2115",
 		":1082=ga@https://198.51.100.10:2115",
+		"1083=pa:us",
 		"18080=pa/app.internal:443",
-		"[::1]:18081=pa@https://203.0.113.20:2117/db.internal:5432",
+		"[::1]:18081=pa:us,sg-egress@https://203.0.113.20:2117/db.internal:5432",
 	})
 	if err != nil {
 		t.Fatalf("parseListenSpecs: %v", err)
@@ -20,10 +21,11 @@ func TestParseListenSpecs(t *testing.T) {
 		{Listen: "127.0.0.1:1080", Line: "ga"},
 		{Listen: "0.0.0.0:1081", Line: "ga", Server: "https://198.51.100.10:2115"},
 		{Listen: ":1082", Line: "ga", Server: "https://198.51.100.10:2115"},
+		{Listen: "127.0.0.1:1083", Line: "pa", Groups: []string{"us"}},
 		{Listen: "127.0.0.1:18080", Line: "pa", Remote: "app.internal:443"},
-		{Listen: "[::1]:18081", Line: "pa", Server: "https://203.0.113.20:2117", Remote: "db.internal:5432"},
+		{Listen: "[::1]:18081", Line: "pa", Groups: []string{"us", "sg-egress"}, Server: "https://203.0.113.20:2117", Remote: "db.internal:5432"},
 	}
-	if !slices.Equal(specs, want) {
+	if !reflect.DeepEqual(specs, want) {
 		t.Errorf("specs = %+v, want %+v", specs, want)
 	}
 
@@ -33,6 +35,10 @@ func TestParseListenSpecs(t *testing.T) {
 		{"99999=ga"},
 		{"1080=unknown"},
 		{"1080=ga@"},
+		{"1080=ga:us"},
+		{"1080=ia:us"},
+		{"1080=pa:"},
+		{"1080=pa:us,"},
 		{"1080=pa/"},
 		{"1080=pa/no-port"},
 		{"1080=ga", "127.0.0.1:1080=pa"},

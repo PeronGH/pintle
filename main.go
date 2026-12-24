@@ -43,7 +43,7 @@ func newRootCmd() *cobra.Command {
 	}
 
 	rootCmd.PersistentFlags().StringVar(&authPath, "auth", defaultAuthFile, "path to auth JSON file")
-	rootCmd.AddCommand(newListenCmd(&authPath), newPingCmd(&authPath), newLoginCmd(&authPath), newServersCmd(&authPath), newNACCmd(&authPath))
+	rootCmd.AddCommand(newListenCmd(&authPath), newPingCmd(&authPath), newLoginCmd(&authPath), newServersCmd(&authPath), newRulesCmd(&authPath), newNACCmd(&authPath))
 	return rootCmd
 }
 
@@ -51,20 +51,21 @@ func newListenCmd(authPath *string) *cobra.Command {
 	var opts listenOptions
 
 	cmd := &cobra.Command{
-		Use:   "listen <listen>=<line>[@<server>][/<remote>]...",
+		Use:   "listen <listen>=<line>[:<groups>][@<server>][/<remote>]...",
 		Short: "Listen on local ports forwarding over Yunshu POP tunnels",
 		Long: `Listen on one or more local ports (TCP and UDP) forwarding over Yunshu POP tunnels.
 
-Each argument has the form <listen>=<line>[@<server>][/<remote>]:
+Each argument has the form <listen>=<line>[:<groups>][@<server>][/<remote>]:
   <listen>  local port (e.g. 1080 -> 127.0.0.1:1080) or host:port
   <line>    tunnel line: ia, ga, or pa
+  <groups>  optional comma-separated PA connection group names or IDs (pa only)
   <server>  optional POP server override (defaults to fastest TLS handshake)
   <remote>  optional host:port for direct TCP+UDP forwarding (omit for mixed SOCKS5+HTTP proxy with UDP associate)
 
-Listeners sharing the same <line> and <server> reuse a single tunnel.`,
+Listeners sharing the same <line>, <groups>, and <server> reuse a single tunnel.`,
 		Example: `  yunshu listen 1080=ga 1081=pa
-  yunshu listen 0.0.0.0:1080=ga@198.51.100.10:2115 1081=pa
-  yunshu listen 1081=pa 18080=pa/app.internal:443`,
+  yunshu listen 1081=pa 1082=pa:us 1083=pa:hk
+  yunshu listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443`,
 		Args: cobra.MinimumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
 			specs, err := parseListenSpecs(args)
@@ -86,14 +87,14 @@ func newPingCmd(authPath *string) *cobra.Command {
 	var opts pingOptions
 
 	cmd := &cobra.Command{
-		Use:   "ping <line>[@<server>] <host>",
+		Use:   "ping <line>[:<groups>][@<server>] <host>",
 		Short: "Send ICMPv4 echo requests through a Yunshu POP tunnel",
 		Example: `  yunshu ping ga 8.8.8.8
-  yunshu ping pa app.internal -c 4
+  yunshu ping pa:us www.google.com -c 4
   yunshu ping ia@198.51.100.10:2115 dns.google`,
 		Args: cobra.ExactArgs(2),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			line, server, err := parseLineServer(args[0])
+			line, groups, server, err := parseLineTarget(args[0])
 			if err != nil {
 				return err
 			}
@@ -103,6 +104,7 @@ func newPingCmd(authPath *string) *cobra.Command {
 			}
 			opts.AuthPath = *authPath
 			opts.Line = line
+			opts.Groups = groups
 			opts.Server = server
 			opts.Host = host
 			opts.Out = cmd.OutOrStdout()
@@ -181,7 +183,7 @@ func runLogin(ctx context.Context, authPath string, opts loginOptions) error {
 func newServersCmd(authPath *string) *cobra.Command {
 	return &cobra.Command{
 		Use:   "servers",
-		Short: "List available IA/GA and PA POP servers",
+		Short: "List available IA, GA, and PA POP servers and PA connection groups",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			auth, err := loadAuth(*authPath)
@@ -193,17 +195,20 @@ func newServersCmd(authPath *string) *cobra.Command {
 				return err
 			}
 			var (
-				ia, pa       []POP
-				iaErr, paErr error
+				ia, ga       []POP
+				pa           paConfig
+				iaErr, gaErr error
+				paErr        error
 				wg           sync.WaitGroup
 			)
-			wg.Go(func() { ia, iaErr = cc.fetchIAAndGAPOPs(cmd.Context()) })
-			wg.Go(func() { pa, paErr = cc.fetchPAPOPs(cmd.Context()) })
+			wg.Go(func() { ia, iaErr = cc.fetchIAPOPs(cmd.Context()) })
+			wg.Go(func() { ga, gaErr = cc.fetchGAPOPs(cmd.Context()) })
+			wg.Go(func() { pa, paErr = cc.fetchPAConfig(cmd.Context()) })
 			wg.Wait()
-			if iaErr != nil && paErr != nil {
-				return errors.Join(iaErr, paErr)
+			if iaErr != nil && gaErr != nil && paErr != nil {
+				return errors.Join(iaErr, gaErr, paErr)
 			}
-			for _, err := range []error{iaErr, paErr} {
+			for _, err := range []error{iaErr, gaErr, paErr} {
 				if err != nil {
 					fmt.Fprintln(cmd.ErrOrStderr(), "warning:", err)
 				}
@@ -216,9 +221,56 @@ func newServersCmd(authPath *string) *cobra.Command {
 					fmt.Fprintf(tw, "%s\t%s\t%s\t%s\n", line, p.Server, cmp.Or(p.Cluster, "-"), cmp.Or(p.Region, "-"))
 				}
 			}
-			writeRows("ia/ga", ia)
-			writeRows("pa", pa)
-			return tw.Flush()
+			writeRows("ia", ia)
+			writeRows("ga", ga)
+			writeRows("pa", pa.POPs)
+			if err := tw.Flush(); err != nil {
+				return err
+			}
+			if len(pa.ConnGroups) > 0 {
+				fmt.Fprintln(cmd.OutOrStdout())
+				gtw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
+				fmt.Fprintln(gtw, "PA GROUP\tTYPE\tREGION\tID")
+				for _, g := range pa.ConnGroups {
+					fmt.Fprintf(gtw, "%s\t%s\t%s\t%s\n", g.Name, cmp.Or(g.Type, "-"), cmp.Or(g.Region, "-"), g.GroupID)
+				}
+				return gtw.Flush()
+			}
+			return nil
+		},
+	}
+}
+
+func newRulesCmd(authPath *string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "rules [pa|ia|ga]",
+		Short: "Fetch routing and bypass rules from the control plane",
+		Args:  cobra.MaximumNArgs(1),
+		RunE: func(cmd *cobra.Command, args []string) error {
+			var line string
+			if len(args) == 1 {
+				line = strings.TrimSpace(args[0])
+				switch line {
+				case "pa", "ia", "ga":
+				default:
+					return fmt.Errorf("unsupported line %q (expected pa, ia, or ga)", line)
+				}
+			}
+			auth, err := loadAuth(*authPath)
+			if err != nil {
+				return err
+			}
+			cc, err := auth.controlClient()
+			if err != nil {
+				return err
+			}
+			rules, err := cc.fetchRoutingRules(cmd.Context(), line)
+			if err != nil {
+				return err
+			}
+			enc := json.NewEncoder(cmd.OutOrStdout())
+			enc.SetIndent("", "  ")
+			return enc.Encode(rules)
 		},
 	}
 }
@@ -256,6 +308,7 @@ func newNACCmd(authPath *string) *cobra.Command {
 type listenSpec struct {
 	Listen string
 	Line   string
+	Groups []string
 	Server string
 	Remote string
 }
@@ -269,7 +322,15 @@ type listenOptions struct {
 
 type tunnelKey struct {
 	line   string
+	groups string
 	server string
+}
+
+func formatLineLabel(line string, groups []string) string {
+	if len(groups) == 0 {
+		return line
+	}
+	return line + ":" + strings.Join(groups, ",")
 }
 
 func parseListenSpecs(args []string) ([]listenSpec, error) {
@@ -324,7 +385,7 @@ func parseListenSpec(raw string) (listenSpec, error) {
 		}
 	}
 
-	line, server, err := parseLineServer(targetPart)
+	line, groups, server, err := parseLineTarget(targetPart)
 	if err != nil {
 		return listenSpec{}, fmt.Errorf("invalid spec %q: %w", raw, err)
 	}
@@ -337,33 +398,50 @@ func parseListenSpec(raw string) (listenSpec, error) {
 	return listenSpec{
 		Listen: listenAddr,
 		Line:   line,
+		Groups: groups,
 		Server: server,
 		Remote: remote,
 	}, nil
 }
 
-func parseLineServer(raw string) (line, server string, err error) {
+func parseLineTarget(raw string) (line string, groups []string, server string, err error) {
 	linePart, rest, hasAt := strings.Cut(raw, "@")
-	line = strings.TrimSpace(linePart)
+	lineName, groupPart, hasGroups := strings.Cut(strings.TrimSpace(linePart), ":")
+	line = strings.TrimSpace(lineName)
 	switch line {
 	case "ia", "ga", "pa":
 	default:
-		return "", "", fmt.Errorf("unsupported line %q (expected ia, ga, or pa)", line)
+		return "", nil, "", fmt.Errorf("unsupported line %q (expected ia, ga, or pa)", line)
+	}
+	if hasGroups {
+		if line != "pa" {
+			return "", nil, "", fmt.Errorf("connection groups are only supported on line \"pa\", not %q", line)
+		}
+		if strings.TrimSpace(groupPart) == "" {
+			return "", nil, "", errors.New("empty connection group after ':'")
+		}
+		for part := range strings.SplitSeq(groupPart, ",") {
+			g := strings.TrimSpace(part)
+			if g == "" {
+				return "", nil, "", fmt.Errorf("empty connection group in %q", groupPart)
+			}
+			groups = append(groups, g)
+		}
 	}
 	if !hasAt {
-		return line, "", nil
+		return line, groups, "", nil
 	}
 	server = strings.TrimRight(strings.TrimSpace(rest), "/")
 	if server == "" {
-		return "", "", errors.New("empty POP server after '@'")
+		return "", nil, "", errors.New("empty POP server after '@'")
 	}
 	if !strings.Contains(server, "://") {
 		server = "https://" + server
 	}
 	if _, err := popDialAddr(server); err != nil {
-		return "", "", err
+		return "", nil, "", err
 	}
-	return line, server, nil
+	return line, groups, server, nil
 }
 
 func parseListenAddr(raw string) (string, error) {
@@ -399,26 +477,31 @@ func runListen(ctx context.Context, opts listenOptions) error {
 
 	type tunnelGroup struct {
 		key    tunnelKey
+		groups []string
 		specs  []listenSpec
 		client *chclient.Client
 	}
 	var (
-		groups   []*tunnelGroup
-		byKey    = make(map[tunnelKey]*tunnelGroup)
-		needIAGA bool
-		needPA   bool
+		groups []*tunnelGroup
+		byKey  = make(map[tunnelKey]*tunnelGroup)
+		needIA bool
+		needGA bool
+		needPA bool
 	)
 	for _, s := range opts.Specs {
-		key := tunnelKey{line: s.Line, server: s.Server}
+		key := tunnelKey{line: s.Line, groups: strings.Join(s.Groups, ","), server: s.Server}
 		grp, ok := byKey[key]
 		if !ok {
-			grp = &tunnelGroup{key: key}
+			grp = &tunnelGroup{key: key, groups: s.Groups}
 			byKey[key] = grp
 			groups = append(groups, grp)
-			if s.Line == "pa" {
+			switch s.Line {
+			case "ia":
+				needIA = true
+			case "ga":
+				needGA = true
+			case "pa":
 				needPA = true
-			} else {
-				needIAGA = true
 			}
 		}
 		grp.specs = append(grp.specs, s)
@@ -427,7 +510,8 @@ func runListen(ctx context.Context, opts listenOptions) error {
 	var (
 		userAttr json.RawMessage
 		iaPOPs   []POP
-		paPOPs   []POP
+		gaPOPs   []POP
+		paCfg    paConfig
 	)
 	fetchGroup, fetchCtx := errgroup.WithContext(ctx)
 	fetchGroup.Go(func() error {
@@ -435,17 +519,24 @@ func runListen(ctx context.Context, opts listenOptions) error {
 		userAttr, err = cc.fetchUserAttr(fetchCtx)
 		return err
 	})
-	if needIAGA {
+	if needIA {
 		fetchGroup.Go(func() error {
 			var err error
-			iaPOPs, err = cc.fetchIAAndGAPOPs(fetchCtx)
+			iaPOPs, err = cc.fetchIAPOPs(fetchCtx)
+			return err
+		})
+	}
+	if needGA {
+		fetchGroup.Go(func() error {
+			var err error
+			gaPOPs, err = cc.fetchGAPOPs(fetchCtx)
 			return err
 		})
 	}
 	if needPA {
 		fetchGroup.Go(func() error {
 			var err error
-			paPOPs, err = cc.fetchPAPOPs(fetchCtx)
+			paCfg, err = cc.fetchPAConfig(fetchCtx)
 			return err
 		})
 	}
@@ -454,11 +545,23 @@ func runListen(ctx context.Context, opts listenOptions) error {
 	}
 
 	for _, grp := range groups {
-		pops, fetchPOPs := iaPOPs, cc.fetchIAAndGAPOPs
-		if grp.key.line == "pa" {
-			pops, fetchPOPs = paPOPs, cc.fetchPAPOPs
+		var (
+			pops      []POP
+			extraInfo json.RawMessage
+		)
+		switch grp.key.line {
+		case "ia":
+			pops = iaPOPs
+		case "ga":
+			pops = gaPOPs
+		case "pa":
+			pops = paCfg.POPs
+			extraInfo, err = resolveConnGroups(grp.groups, paCfg.ConnGroups)
+			if err != nil {
+				return err
+			}
 		}
-		grp.client, err = newTunnelClient(auth.Token, userAttr, grp.key.line, grp.key.server, opts.UpstreamProxy, opts.Verbose, pops, fetchPOPs)
+		grp.client, err = newTunnelClient(auth.Token, userAttr, extraInfo, grp.key.line, grp.groups, grp.key.server, opts.UpstreamProxy, opts.Verbose, pops, cc.popFetcher(grp.key.line))
 		if err != nil {
 			return err
 		}
@@ -502,11 +605,14 @@ func runListen(ctx context.Context, opts listenOptions) error {
 
 	g, ctx := errgroup.WithContext(ctx)
 	for _, b := range bound {
+		label := formatLineLabel(b.grp.key.line, b.grp.groups)
 		if b.spec.Remote == "" {
-			log.Printf("listening on %s (%s, SOCKS5+HTTP, TCP+UDP)", b.ln.Addr(), b.grp.key.line)
-			g.Go(func() error { return serveMixedProxy(ctx, b.ln, b.udp, b.grp.client.DialContext, logger) })
+			log.Printf("listening on %s (%s, SOCKS5+HTTP, TCP+UDP)", b.ln.Addr(), label)
+			g.Go(func() error {
+				return serveMixedProxy(ctx, b.ln, b.udp, b.grp.client.DialContext, b.grp.client.ListenPacket, logger)
+			})
 		} else {
-			log.Printf("listening on %s -> %s (%s, TCP+UDP)", b.ln.Addr(), b.spec.Remote, b.grp.key.line)
+			log.Printf("listening on %s -> %s (%s, TCP+UDP)", b.ln.Addr(), b.spec.Remote, label)
 			g.Go(func() error { return serveForward(ctx, b.ln, b.udp, b.grp.client.DialContext, b.spec.Remote, logger) })
 		}
 	}
@@ -520,37 +626,47 @@ func runListen(ctx context.Context, opts listenOptions) error {
 	return g.Wait()
 }
 
-func fetchTunnelConfig(ctx context.Context, cc *controlClient, line string) (json.RawMessage, []POP, func(context.Context) ([]POP, error), error) {
-	fetchPOPs := cc.fetchIAAndGAPOPs
-	if line == "pa" {
-		fetchPOPs = cc.fetchPAPOPs
-	}
-	var (
-		userAttr json.RawMessage
-		pops     []POP
-	)
+func fetchTunnelConfig(ctx context.Context, cc *controlClient, line string, groups []string) (userAttr, extraInfo json.RawMessage, pops []POP, fetchPOPs func(context.Context) ([]POP, error), err error) {
+	fetchPOPs = cc.popFetcher(line)
+	var paCfg paConfig
 	g, fetchCtx := errgroup.WithContext(ctx)
 	g.Go(func() error {
 		var err error
 		userAttr, err = cc.fetchUserAttr(fetchCtx)
 		return err
 	})
-	g.Go(func() error {
-		var err error
-		pops, err = fetchPOPs(fetchCtx)
-		return err
-	})
-	if err := g.Wait(); err != nil {
-		return nil, nil, nil, err
+	if line == "pa" {
+		g.Go(func() error {
+			var err error
+			paCfg, err = cc.fetchPAConfig(fetchCtx)
+			pops = paCfg.POPs
+			return err
+		})
+	} else {
+		g.Go(func() error {
+			var err error
+			pops, err = fetchPOPs(fetchCtx)
+			return err
+		})
 	}
-	return userAttr, pops, fetchPOPs, nil
+	if err := g.Wait(); err != nil {
+		return nil, nil, nil, nil, err
+	}
+	if line == "pa" {
+		extraInfo, err = resolveConnGroups(groups, paCfg.ConnGroups)
+		if err != nil {
+			return nil, nil, nil, nil, err
+		}
+	}
+	return userAttr, extraInfo, pops, fetchPOPs, nil
 }
 
-func newTunnelClient(token string, userAttr json.RawMessage, line, serverOverride, upstreamProxy string, verbose bool, pops []POP, fetchPOPs func(context.Context) ([]POP, error)) (*chclient.Client, error) {
+func newTunnelClient(token string, userAttr, extraInfo json.RawMessage, line string, groups []string, serverOverride, upstreamProxy string, verbose bool, pops []POP, fetchPOPs func(context.Context) ([]POP, error)) (*chclient.Client, error) {
 	pop, err := selectPOP(pops, line, serverOverride)
 	if err != nil {
 		return nil, err
 	}
+	label := formatLineLabel(line, groups)
 	var dialTLS dialFunc
 	if serverOverride == "" && upstreamProxy == "" {
 		// Chisel calls this for every (re)connect, so each one races the latest POPs.
@@ -560,7 +676,7 @@ func newTunnelClient(token string, userAttr json.RawMessage, line, serverOverrid
 			}
 			pop, conn, err := racePOPs(ctx, pops)
 			if err == nil {
-				log.Printf("%s: connecting via %s", line, pop.Server)
+				log.Printf("%s: connecting via %s", label, pop.Server)
 			}
 			return conn, err
 		}
@@ -577,9 +693,10 @@ func newTunnelClient(token string, userAttr json.RawMessage, line, serverOverrid
 			ServerName: pop.SNI,
 		},
 		Yunshu: &chclient.YunshuConfig{
-			Token:    token,
-			Line:     line,
-			UserAttr: userAttr,
+			Token:     token,
+			Line:      line,
+			UserAttr:  userAttr,
+			ExtraInfo: extraInfo,
 		},
 	})
 	if err != nil {

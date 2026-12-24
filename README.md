@@ -10,16 +10,20 @@ go build -o yunshu .
 # Authenticate via browser SSO and write ./yunshu-auth.json (mode 0600)
 ./yunshu login --server https://ztna.example.com:8443 --corp acme
 
-# Listen on one or more local ports (TCP and UDP on each port: <listen>=<line>[@<server>][/<remote>])
-./yunshu listen 1080=ga 1081=pa
+# Listen on one or more local ports (TCP and UDP on each port: <listen>=<line>[:<groups>][@<server>][/<remote>])
+./yunshu listen 1080=ga 1081=pa 1082=pa:us
 ./yunshu listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443
 
 # Send ICMPv4 echo requests through a POP tunnel
 ./yunshu ping ga 8.8.8.8 -c 4
-./yunshu ping pa app.internal
+./yunshu ping pa:us app.internal
 
-# List available IA/GA and PA POP servers
+# List available IA, GA, and PA POP servers and PA connection groups
 ./yunshu servers
+
+# Fetch routing and bypass rules (pa, ia, ga, or all)
+./yunshu rules
+./yunshu rules pa
 
 # Fetch 802.1X (NAC) wired and Wi-Fi connection profiles
 ./yunshu nac

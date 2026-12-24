@@ -22,6 +22,7 @@ const (
 type pingOptions struct {
 	AuthPath      string
 	Line          string
+	Groups        []string
 	Server        string
 	Host          string
 	Count         int
@@ -52,11 +53,11 @@ func runPing(ctx context.Context, opts pingOptions) error {
 		return err
 	}
 
-	userAttr, pops, fetchPOPs, err := fetchTunnelConfig(ctx, cc, opts.Line)
+	userAttr, extraInfo, pops, fetchPOPs, err := fetchTunnelConfig(ctx, cc, opts.Line, opts.Groups)
 	if err != nil {
 		return err
 	}
-	client, err := newTunnelClient(auth.Token, userAttr, opts.Line, opts.Server, opts.UpstreamProxy, opts.Verbose, pops, fetchPOPs)
+	client, err := newTunnelClient(auth.Token, userAttr, extraInfo, opts.Line, opts.Groups, opts.Server, opts.UpstreamProxy, opts.Verbose, pops, fetchPOPs)
 	if err != nil {
 		return err
 	}
@@ -88,7 +89,7 @@ func runPingLoop(ctx context.Context, conn net.Conn, opts pingOptions) error {
 	_, _ = rand.Read(idBytes[:])
 	id := binary.BigEndian.Uint16(idBytes[:])
 
-	fmt.Fprintf(opts.Out, "PING %s via %s: %d data bytes\n", opts.Host, opts.Line, icmpPayloadSize)
+	fmt.Fprintf(opts.Out, "PING %s via %s: %d data bytes\n", opts.Host, formatLineLabel(opts.Line, opts.Groups), icmpPayloadSize)
 
 	var (
 		mu      sync.Mutex
