@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - uses: golangci/golangci-lint-action@v10
+        with:
+          version: v2.16.0
+      - run: go test -race ./...
+
+  release:
+    needs: check
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      # Grows with every push. It restarts if this file is renamed.
+      VERSION: v0.${{ github.run_number }}.0
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+      - name: Build
+        env:
+          CGO_ENABLED: 0
+        run: |
+          git tag "$VERSION" # go build stamps the binaries with it
+          for target in {linux,darwin,windows}/{amd64,arm64}; do
+            export GOOS=${target%/*} GOARCH=${target#*/}
+            # Output outside the checkout, or the version is stamped as dirty.
+            go build -ldflags='-s -w' -o "$RUNNER_TEMP/dist/yunshu-$GOOS-$GOARCH$(go env GOEXE)" .
+          done
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$VERSION" "$RUNNER_TEMP"/dist/* --target "$GITHUB_SHA" --generate-notes

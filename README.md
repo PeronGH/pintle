@@ -4,9 +4,9 @@ Lightweight CLI client for EagleCloud Yunshu Chisel-derived POP tunnels, exposin
 
 ## Usage
 
-```bash
-go build -o yunshu .
+Download a binary from the [latest release](https://github.com/PeronGH/yunshu/releases/latest), or build one with `go build -o yunshu .`. Every push to `main` is released.
 
+```bash
 # Authenticate via browser SSO and write ./yunshu-auth.json (mode 0600)
 ./yunshu login --server https://ztna.example.com:8443 --corp acme
 
