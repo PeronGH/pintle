@@ -38,3 +38,7 @@ curl --socks5-hostname 127.0.0.1:1080 https://example.com/
 curl -x http://127.0.0.1:1080 https://example.com/
 curl -x http://127.0.0.1:1080 http://example.com/
 ```
+
+## License
+
+[AGPL-3.0-only](LICENSE)
