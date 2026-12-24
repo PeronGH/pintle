@@ -1,5 +1,5 @@
-github.com/PeronGH/chisel v0.0.0-20261224085941-affd4956b922 h1:YsLU7Aa2T6lwNGs2ctTen49rYw0WbYPNMZjPvnAlZlA=
-github.com/PeronGH/chisel v0.0.0-20261224085941-affd4956b922/go.mod h1:ahZMFePTU37b60J+hQjnEKQpbZBCmxEvNcPSSqg4dNE=
+github.com/PeronGH/chisel v0.0.0-20261224090402-01a763d9bd7a h1:IjuimlXt/x+mNJQJGzv7/f022zO793WYtAmukOTjWIg=
+github.com/PeronGH/chisel v0.0.0-20261224090402-01a763d9bd7a/go.mod h1:ahZMFePTU37b60J+hQjnEKQpbZBCmxEvNcPSSqg4dNE=
 github.com/andrew-d/go-termutil v0.0.0-20150726205930-009166a695a2 h1:axBiC50cNZOs7ygH5BgQp4N+aYrZ2DNpWZ1KG3VOSOM=
 github.com/andrew-d/go-termutil v0.0.0-20150726205930-009166a695a2/go.mod h1:jnzFpU88PccN/tPPhCpnNU8mZphvKxYM9lLNkd8e+os=
 github.com/armon/go-socks5 v0.0.0-20160902184237-e75332964ef5 h1:0CwZNZbxp69SHPdPJAN/hZIm0C4OItdklCFmMRWYpio=
