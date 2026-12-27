@@ -70,7 +70,7 @@ Listeners sharing the same <line>, <groups>, and <server> reuse a single tunnel.
 
 "system" listens on a free local port and registers it as the current user's system proxy.
 On exit the system proxy is turned off; earlier settings are not restored. If pintle was
-killed, run it again and exit normally to turn the proxy off. macOS needs an admin account.`,
+killed, run it again to replace or clear what it left behind. macOS needs an admin account.`,
 		Example: `  pintle listen 1080=ga 1081=pa
   pintle listen system=ga 1081=pa
   pintle listen 1081=pa 1082=pa:us 1083=pa:hk
@@ -461,6 +461,12 @@ func parseListenAddr(raw string) (string, error) {
 func runListen(ctx context.Context, opts listenOptions) error {
 	var targets []tunnelTarget
 	for _, spec := range opts.Specs {
+		if spec.Listen == systemListen {
+			// Clear what a killed run left behind now, in case this one fails to start.
+			if err := clearSystemProxy(); err != nil {
+				return fmt.Errorf("clear system proxy: %w", err)
+			}
+		}
 		if !slices.Contains(targets, spec.Target) {
 			targets = append(targets, spec.Target)
 		}
@@ -624,7 +630,7 @@ func newTunnelClient(cc *controlClient, opts tunnelOptions, target tunnelTarget,
 		Server:           pop.Server,
 		KeepAlive:        10 * time.Second,
 		MaxRetryCount:    -1,
-		MaxRetryInterval: 30 * time.Second,
+		MaxRetryInterval: 5 * time.Second,
 		Proxy:            opts.UpstreamProxy,
 		DialTLSContext:   dialTLS,
 		TLS: chclient.TLSConfig{
