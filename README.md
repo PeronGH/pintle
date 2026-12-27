@@ -14,6 +14,9 @@ pintle login --server https://ztna.example.com:8443 --corp acme
 pintle listen 1080=ga 1081=pa 1082=pa:us
 pintle listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443
 
+# Register a listener as the system proxy until exit (no root; macOS needs an admin account)
+pintle listen system=ga 1081=pa
+
 # Send ICMPv4 echo requests through a POP tunnel
 pintle ping ga 8.8.8.8 -c 4
 pintle ping pa:us app.internal

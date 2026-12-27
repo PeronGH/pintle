@@ -11,6 +11,7 @@ func TestParseListenSpecs(t *testing.T) {
 		"0.0.0.0:1081=ga@198.51.100.10:2115",
 		":1082=ga@https://198.51.100.10:2115",
 		"1083=pa:us",
+		"system=ga",
 		"18080=pa/app.internal:443",
 		"[::1]:18081=pa:us,sg-egress@https://203.0.113.20:2117/db.internal:5432",
 	})
@@ -22,6 +23,7 @@ func TestParseListenSpecs(t *testing.T) {
 		{Listen: "0.0.0.0:1081", Target: tunnelTarget{Line: "ga", Server: "https://198.51.100.10:2115"}},
 		{Listen: ":1082", Target: tunnelTarget{Line: "ga", Server: "https://198.51.100.10:2115"}},
 		{Listen: "127.0.0.1:1083", Target: tunnelTarget{Line: "pa", Groups: "us"}},
+		{Listen: "system", Target: tunnelTarget{Line: "ga"}},
 		{Listen: "127.0.0.1:18080", Target: tunnelTarget{Line: "pa"}, Remote: "app.internal:443"},
 		{Listen: "[::1]:18081", Target: tunnelTarget{Line: "pa", Groups: "us,sg-egress", Server: "https://203.0.113.20:2117"}, Remote: "db.internal:5432"},
 	}
@@ -42,6 +44,8 @@ func TestParseListenSpecs(t *testing.T) {
 		{"1080=pa/"},
 		{"1080=pa/no-port"},
 		{"1080=ga", "127.0.0.1:1080=pa"},
+		{"system=pa/app.internal:443"},
+		{"system=ga", "system=pa"},
 	}
 	for _, tc := range invalid {
 		if _, err := parseListenSpecs(tc); err == nil {

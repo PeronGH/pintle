@@ -24,7 +24,11 @@ import (
 )
 
 func main() {
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	signals := []os.Signal{os.Interrupt, syscall.SIGTERM}
+	if !signal.Ignored(syscall.SIGHUP) { // nohup
+		signals = append(signals, syscall.SIGHUP)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), signals...)
 	defer stop()
 	if err := newRootCmd().ExecuteContext(ctx); err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
@@ -56,14 +60,19 @@ func newListenCmd(authPath *string) *cobra.Command {
 		Long: `Listen on one or more local ports (TCP and UDP) forwarding over Yunshu POP tunnels.
 
 Each argument has the form <listen>=<line>[:<groups>][@<server>][/<remote>]:
-  <listen>  local port (e.g. 1080 -> 127.0.0.1:1080) or host:port
+  <listen>  local port (e.g. 1080 -> 127.0.0.1:1080), host:port, or "system"
   <line>    tunnel line: ia, ga, or pa
   <groups>  optional comma-separated PA connection group names or IDs (pa only)
   <server>  optional POP server override (defaults to fastest TLS handshake)
   <remote>  optional host:port for direct TCP+UDP forwarding (omit for mixed SOCKS5+HTTP proxy with UDP associate)
 
-Listeners sharing the same <line>, <groups>, and <server> reuse a single tunnel.`,
+Listeners sharing the same <line>, <groups>, and <server> reuse a single tunnel.
+
+"system" listens on a free local port and registers it as the current user's system proxy.
+On exit the system proxy is turned off; earlier settings are not restored. If pintle was
+killed, run it again and exit normally to turn the proxy off. macOS needs an admin account.`,
 		Example: `  pintle listen 1080=ga 1081=pa
+  pintle listen system=ga 1081=pa
   pintle listen 1081=pa 1082=pa:us 1083=pa:hk
   pintle listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443`,
 		Args: cobra.MinimumNArgs(1),
@@ -307,8 +316,11 @@ type tunnelOptions struct {
 	Verbose       bool
 }
 
+// systemListen is the listen address that registers the listener as the system proxy.
+const systemListen = "system"
+
 type listenSpec struct {
-	Listen string
+	Listen string // host:port or systemListen
 	Target tunnelTarget
 	Remote string
 }
@@ -375,6 +387,9 @@ func parseListenSpec(raw string) (listenSpec, error) {
 		return listenSpec{}, fmt.Errorf("invalid spec %q: %w", raw, err)
 	}
 	if remote != "" {
+		if listenAddr == systemListen {
+			return listenSpec{}, fmt.Errorf("invalid spec %q: the system proxy cannot have a remote target", raw)
+		}
 		host, port, err := net.SplitHostPort(remote)
 		if err != nil || host == "" || port == "" {
 			return listenSpec{}, fmt.Errorf("invalid spec %q: invalid remote %q (expected host:port)", raw, remote)
@@ -424,6 +439,9 @@ func parseListenAddr(raw string) (string, error) {
 	if raw == "" {
 		return "", errors.New("empty listen address")
 	}
+	if raw == systemListen {
+		return raw, nil
+	}
 	if port, err := strconv.Atoi(raw); err == nil {
 		if port < 0 || port > 65535 {
 			return "", fmt.Errorf("invalid port %q", raw)
@@ -465,7 +483,11 @@ func runListen(ctx context.Context, opts listenOptions) error {
 		}
 	}
 	for _, spec := range opts.Specs {
-		ln, err := net.Listen("tcp", spec.Listen)
+		addr := spec.Listen
+		if addr == systemListen {
+			addr = "127.0.0.1:0"
+		}
+		ln, err := net.Listen("tcp", addr)
 		if err != nil {
 			closeBound()
 			return err
@@ -507,7 +529,28 @@ func runListen(ctx context.Context, opts listenOptions) error {
 		}
 		g.Go(client.Wait)
 	}
+	for _, b := range bound {
+		if b.spec.Listen == systemListen {
+			g.Go(func() error {
+				return holdSystemProxy(ctx, b.ln.Addr().String())
+			})
+		}
+	}
 	return g.Wait()
+}
+
+// holdSystemProxy keeps addr registered as the system proxy until ctx is done.
+func holdSystemProxy(ctx context.Context, addr string) error {
+	if err := setSystemProxy(addr); err != nil {
+		return errors.Join(fmt.Errorf("set system proxy: %w", err), clearSystemProxy())
+	}
+	log.Printf("system proxy set to %s", addr)
+	<-ctx.Done()
+	if err := clearSystemProxy(); err != nil {
+		return fmt.Errorf("clear system proxy: %w", err)
+	}
+	log.Print("system proxy cleared")
+	return nil
 }
 
 // newTunnelClients returns an unstarted client for each target.
