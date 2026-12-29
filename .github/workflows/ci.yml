@@ -49,3 +49,20 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$VERSION" "$RUNNER_TEMP"/dist/* --target "$GITHUB_SHA" --generate-notes
+      - uses: actions/checkout@v7
+        with:
+          repository: PeronGH/homebrew-tap
+          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
+          path: tap
+      - name: Update tap
+        working-directory: tap
+        run: |
+          sed -i "s/^  version .*/  version \"${VERSION#v}\"/" Formula/pintle.rb
+          for f in "$RUNNER_TEMP"/dist/pintle-{darwin,linux}-*; do
+            sum=$(sha256sum "$f" | cut -d' ' -f1)
+            sed -i "/$(basename "$f")\"$/{n;s/\".*\"/\"$sum\"/}" Formula/pintle.rb
+          done
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "feat(pintle): update to ${VERSION#v}"
+          git push
