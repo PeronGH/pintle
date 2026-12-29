@@ -11,6 +11,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strconv"
 	"strings"
@@ -392,5 +393,38 @@ func TestServeReturnsWhenOneSocketFails(t *testing.T) {
 				t.Fatal("expected the UDP read error")
 			}
 		})
+	}
+}
+
+func TestHTTPProxyIsTransparent(t *testing.T) {
+	finish := make(chan struct{})
+	target := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body := r.Header.Get("X-Forwarded-For") + "|" + r.Header.Get("Forwarded")
+		w.Header().Set("Content-Length", strconv.Itoa(len(body)+1))
+		_, _ = io.WriteString(w, body)
+		_ = http.NewResponseController(w).Flush()
+		<-finish
+		_, _ = io.WriteString(w, ".")
+	}))
+	defer target.Close()
+	defer close(finish)
+	proxy := httptest.NewServer(newHTTPProxy(directRoute.dial, log.New(t.Output(), "", 0)))
+	defer proxy.Close()
+
+	proxyURL, _ := url.Parse(proxy.URL)
+	client := &http.Client{Timeout: 5 * time.Second, Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return proxyURL, nil }}}
+	req, _ := http.NewRequest(http.MethodGet, target.URL, nil)
+	req.Header.Set("X-Forwarded-For", "192.0.2.1")
+	req.Header.Set("Forwarded", "for=192.0.2.1")
+	resp, err := client.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	want := "192.0.2.1|for=192.0.2.1"
+	got := make([]byte, len(want))
+	// The target has not finished the body yet.
+	if _, err := io.ReadFull(resp.Body, got); err != nil || string(got) != want {
+		t.Fatalf("got %q, %v, want %q", got, err, want)
 	}
 }

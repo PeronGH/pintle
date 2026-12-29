@@ -487,9 +487,16 @@ func (c peekedConn) WriteTo(w io.Writer) (int64, error) { return c.r.WriteTo(w) 
 func newHTTPProxy(dial dialFunc, logger *log.Logger) http.Handler {
 	forward := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
-			// ReverseProxy drops query parameters that Go cannot parse.
+			// ReverseProxy drops query parameters that Go cannot parse, and
+			// forwarding headers.
 			r.Out.URL.RawQuery = r.In.URL.RawQuery
+			for _, name := range []string{"Forwarded", "X-Forwarded-For", "X-Forwarded-Host", "X-Forwarded-Proto"} {
+				if values, ok := r.In.Header[name]; ok {
+					r.Out.Header[name] = values
+				}
+			}
 		},
+		FlushInterval: -1, // do not hold back responses that arrive slowly
 		Transport: &http.Transport{
 			DialContext:         dial,
 			DisableCompression:  true,
