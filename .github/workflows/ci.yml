@@ -49,20 +49,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: gh release create "$VERSION" "$RUNNER_TEMP"/dist/* --target "$GITHUB_SHA" --generate-notes
-      - uses: actions/checkout@v7
+      - uses: PeronGH/homebrew-tap@main
         with:
-          repository: PeronGH/homebrew-tap
-          ssh-key: ${{ secrets.TAP_DEPLOY_KEY }}
-          path: tap
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version-file: tap/package.json
-      - name: Update tap
-        working-directory: tap
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          bun src/update.ts pintle
-          git push
+          package: pintle
+          deploy-key: ${{ secrets.TAP_DEPLOY_KEY }}
