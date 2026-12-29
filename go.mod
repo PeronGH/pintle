@@ -3,7 +3,7 @@ module github.com/PeronGH/pintle
 go 1.27.5
 
 require (
-	github.com/PeronGH/chisel v0.0.0-20261227112637-468f2b40cef5
+	github.com/PeronGH/chisel v0.0.0-20261229090411-19de46693c2b
 	github.com/sagernet/sing v0.9.6
 	github.com/spf13/cobra v1.10.2
 	golang.org/x/sync v0.25.0
