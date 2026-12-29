@@ -694,7 +694,6 @@ func newTunnelClient(cc *controlClient, opts tunnelOptions, target tunnelTarget,
 		DialTLSContext:   dialTLS,
 		TLS: chclient.TLSConfig{
 			SkipVerify: true,
-			ServerName: pop.SNI,
 		},
 		Yunshu: &chclient.YunshuConfig{
 			Token:     cc.token,

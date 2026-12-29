@@ -21,7 +21,6 @@ import (
 // POP describes a single Yunshu tunnel endpoint returned by the control plane.
 type POP struct {
 	Server  string
-	SNI     string
 	Region  string
 	Cluster string
 }
@@ -46,7 +45,6 @@ var tunnelLines = []string{"ia", "ga", "pa"}
 const (
 	yunshuAppVersion    = "2.3.10.104"
 	yunshuPluginVersion = "2.3.10.104"
-	defaultPOPSNI       = "sp.eagleyun.cn"
 	tokenPollInterval   = time.Second
 	tokenPendingCode    = -102
 )
@@ -263,7 +261,6 @@ func (c *controlClient) fetchGA(ctx context.Context) (lineConfig, error) {
 		Priority int `json:"priority"`
 		POPs     []struct {
 			Server string `json:"server"`
-			SNI    string `json:"sni"`
 			Region string `json:"region"`
 		} `json:"pops"`
 	}
@@ -284,7 +281,6 @@ func (c *controlClient) fetchGA(ctx context.Context) (lineConfig, error) {
 			if h := strings.TrimSpace(p.Server); h != "" {
 				out.POPs = append(out.POPs, POP{
 					Server: h,
-					SNI:    strings.TrimSpace(p.SNI),
 					Region: strings.TrimSpace(p.Region),
 				})
 			}
@@ -298,7 +294,6 @@ type popCluster struct {
 	Priority int    `json:"priority"`
 	Servers  []struct {
 		Host   string `json:"host"`
-		SNI    string `json:"sni"`
 		Region string `json:"region"`
 	} `json:"servers"`
 }
@@ -325,7 +320,6 @@ func (c *controlClient) fetchPA(ctx context.Context) (lineConfig, error) {
 			if h := strings.TrimSpace(s.Host); h != "" {
 				out.POPs = append(out.POPs, POP{
 					Server:  h,
-					SNI:     strings.TrimSpace(s.SNI),
 					Region:  strings.TrimSpace(s.Region),
 					Cluster: strings.TrimSpace(cl.Name),
 				})
@@ -403,13 +397,6 @@ func popDialAddr(server string) (string, error) {
 	return net.JoinHostPort(u.Hostname(), port), nil
 }
 
-func popTLSConfig(pop POP) *tls.Config {
-	return &tls.Config{
-		InsecureSkipVerify: true,
-		ServerName:         cmp.Or(pop.SNI, defaultPOPSNI),
-	}
-}
-
 // racePOPs dials all candidate POPs concurrently over TLS and returns the
 // first POP whose TLS handshake succeeds along with that connection.
 func racePOPs(ctx context.Context, pops []POP) (POP, net.Conn, error) {
@@ -423,6 +410,10 @@ func racePOPs(ctx context.Context, pops []POP) (POP, net.Conn, error) {
 	}
 	ch := make(chan result, len(pops))
 	base := &net.Dialer{Timeout: dialTimeout}
+	// Leave ServerName out, so that dialing an IP sends no SNI. The control plane
+	// suggests names that do not resolve to the POP, and gateways that route by
+	// SNI would connect to the wrong host.
+	tlsConfig := &tls.Config{InsecureSkipVerify: true}
 	for _, p := range pops {
 		go func(pop POP) {
 			addr, err := popDialAddr(pop.Server)
@@ -430,7 +421,7 @@ func racePOPs(ctx context.Context, pops []POP) (POP, net.Conn, error) {
 				ch <- result{pop: pop, err: err}
 				return
 			}
-			d := tls.Dialer{NetDialer: base, Config: popTLSConfig(pop)}
+			d := tls.Dialer{NetDialer: base, Config: tlsConfig}
 			conn, err := d.DialContext(raceCtx, "tcp", addr)
 			ch <- result{pop: pop, conn: conn, err: err}
 		}(p)

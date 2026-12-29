@@ -45,11 +45,11 @@ func TestFetchPOPs(t *testing.T) {
 			{"host":"https://ia2.example:2115"}
 		]}}`,
 		"GET /api/agent/v1/configs/ia_ga_config": `{"code":0,"data":{"ga_clusters":[
-			{"priority":50,"pops":[{"server":"https://ia2.example:2115","sni":"ztna.example","region":"asia-sg"}]}
+			{"priority":50,"pops":[{"server":"https://ia2.example:2115","region":"asia-sg"}]}
 		]}}`,
 		"POST /api/agent/v1/configs/pa_v3": `{"code":0,"data":{"default_config":{"pop_clusters":[
-			{"name":"LOW","priority":10,"servers":[{"host":"https://pa-low.example:2117","sni":"ztna.example","region":"us"}]},
-			{"name":"HIGH","priority":60,"servers":[{"host":"https://pa-high.example:2117","sni":"ztna.example","region":"sg"}]}
+			{"name":"LOW","priority":10,"servers":[{"host":"https://pa-low.example:2117","region":"us"}]},
+			{"name":"HIGH","priority":60,"servers":[{"host":"https://pa-high.example:2117","region":"sg"}]}
 		]}}}`,
 	})
 	cc, err := newControlClient(srv.URL, "dev-1", "jwt-tok")
@@ -66,11 +66,11 @@ func TestFetchPOPs(t *testing.T) {
 			{Server: "https://ia2.example:2115"},
 		}},
 		{line: "ga", want: []POP{
-			{Server: "https://ia2.example:2115", SNI: "ztna.example", Region: "asia-sg"},
+			{Server: "https://ia2.example:2115", Region: "asia-sg"},
 		}},
 		{line: "pa", want: []POP{ // by priority
-			{Server: "https://pa-high.example:2117", SNI: "ztna.example", Region: "sg", Cluster: "HIGH"},
-			{Server: "https://pa-low.example:2117", SNI: "ztna.example", Region: "us", Cluster: "LOW"},
+			{Server: "https://pa-high.example:2117", Region: "sg", Cluster: "HIGH"},
+			{Server: "https://pa-low.example:2117", Region: "us", Cluster: "LOW"},
 		}},
 	}
 	for _, tc := range cases {
@@ -103,8 +103,8 @@ func TestConnGroupsExtraInfo(t *testing.T) {
 }
 
 func TestSelectPOP(t *testing.T) {
-	first := POP{Server: "https://pop1.example:2117", SNI: "ztna.example"}
-	second := POP{Server: "https://pop2.example:2117", SNI: "ztna.example"}
+	first := POP{Server: "https://pop1.example:2117"}
+	second := POP{Server: "https://pop2.example:2117"}
 	cases := []struct {
 		name     string
 		override string
@@ -175,18 +175,18 @@ func TestRacePOPs(t *testing.T) {
 
 	pops := []POP{
 		{Server: "https://" + brokenLn.Addr().String(), Region: "broken-tls"},
-		{Server: "https://" + liveAddr, Region: "live", SNI: "ztna.example"},
+		{Server: "https://" + liveAddr, Region: "live"},
 	}
 	winPOP, winConn, err := racePOPs(context.Background(), pops)
 	if err != nil {
 		t.Fatalf("racePOPs: %v", err)
 	}
 	defer winConn.Close()
-	if winPOP.Region != "live" || winPOP.SNI != "ztna.example" {
+	if winPOP.Region != "live" {
 		t.Fatalf("unexpected winning POP: %+v", winPOP)
 	}
-	if sni := <-seenSNI; sni != "ztna.example" {
-		t.Fatalf("TLS SNI = %q, want ztna.example", sni)
+	if sni := <-seenSNI; sni != "" {
+		t.Fatalf("TLS SNI = %q, want none", sni)
 	}
 
 	if _, _, err := racePOPs(context.Background(), []POP{{Server: "https://" + brokenLn.Addr().String()}}); err == nil {
