@@ -10,12 +10,15 @@ Install with `go install github.com/PeronGH/pintle@latest`, or download a binary
 # Authenticate via browser SSO and write ./pintle-auth.json (mode 0600)
 pintle login --server https://ztna.example.com:8443 --corp acme
 
-# Listen on one or more local ports (TCP and UDP on each port: <listen>=<line>[:<groups>][@<server>][/<remote>])
+# Listen on one or more local ports (TCP and UDP on each port: <listen>=<line>[:<groups>][@<server>][+...][/<remote>])
 pintle listen 1080=ga 1081=pa 1082=pa:us
 pintle listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443
 
+# Split traffic: pa takes what its rules cover, and the last target takes the rest
+pintle listen 1080=pa+ga 1081=pa+direct
+
 # Register a listener as the system proxy until exit (no root; macOS needs an admin account)
-pintle listen system=ga 1081=pa
+pintle listen system=pa+ga
 
 # Send ICMPv4 echo requests through a POP tunnel
 pintle ping ga 8.8.8.8 -c 4

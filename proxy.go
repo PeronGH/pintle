@@ -32,16 +32,9 @@ type (
 	listenPacketFunc func(ctx context.Context) (net.PacketConn, error)
 )
 
-func (dial dialFunc) withTimeout(ctx context.Context, network, address string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, dialTimeout)
-	defer cancel()
-	return dial(ctx, network, address)
-}
-
 // serveMixedProxy serves SOCKS5 (TCP CONNECT + UDP ASSOCIATE) and HTTP proxy
-// clients on ln and udpConn until ctx is done, reaching TCP targets with dial and
-// UDP targets through listenPacket.
-func serveMixedProxy(ctx context.Context, ln net.Listener, udpConn *net.UDPConn, dial dialFunc, listenPacket listenPacketFunc, logger *log.Logger) error {
+// clients on ln and udpConn until ctx is done, reaching each target through out.
+func serveMixedProxy(ctx context.Context, ln net.Listener, udpConn *net.UDPConn, out routes, logger *log.Logger) error {
 	g, ctx := errgroup.WithContext(ctx)
 	stopClose := context.AfterFunc(ctx, func() {
 		_ = ln.Close()
@@ -50,14 +43,14 @@ func serveMixedProxy(ctx context.Context, ln net.Listener, udpConn *net.UDPConn,
 	defer stopClose()
 
 	httpServer := &http.Server{
-		Handler:           newHTTPProxy(dial.withTimeout, logger),
+		Handler:           newHTTPProxy(out.dial, logger),
 		ReadHeaderTimeout: handshakeTimeout,
 		ErrorLog:          logger,
 	}
 	httpLn := httpListener{Listener: ln, conns: make(chan net.Conn), done: ctx.Done()}
 	go func() { _ = httpServer.Serve(httpLn) }()
 
-	relay := newUDPRelay(udpConn, listenPacket, true, logger)
+	relay := newUDPRelay(udpConn, out, true, logger)
 	defer relay.closeAll()
 	assocs := newUDPAssociations(relay)
 
@@ -83,7 +76,7 @@ func serveMixedProxy(ctx context.Context, ln net.Listener, udpConn *net.UDPConn,
 				}
 				_ = conn.SetReadDeadline(time.Time{})
 				if first[0] == 5 {
-					serveSOCKS5Conn(ctx, peeked, assocs, dial.withTimeout, logger)
+					serveSOCKS5Conn(ctx, peeked, assocs, out.dial, logger)
 					return
 				}
 				select {
@@ -99,7 +92,7 @@ func serveMixedProxy(ctx context.Context, ln net.Listener, udpConn *net.UDPConn,
 
 // serveForward forwards both TCP connections on ln and UDP datagrams on udpConn
 // to target until ctx is done.
-func serveForward(ctx context.Context, ln net.Listener, udpConn *net.UDPConn, dial dialFunc, listenPacket listenPacketFunc, target string, logger *log.Logger) error {
+func serveForward(ctx context.Context, ln net.Listener, udpConn *net.UDPConn, out routes, target string, logger *log.Logger) error {
 	g, ctx := errgroup.WithContext(ctx)
 	stopClose := context.AfterFunc(ctx, func() {
 		_ = ln.Close()
@@ -108,10 +101,10 @@ func serveForward(ctx context.Context, ln net.Listener, udpConn *net.UDPConn, di
 	defer stopClose()
 
 	g.Go(func() error {
-		return serveTCPForward(ctx, ln, dial.withTimeout, target, logger)
+		return serveTCPForward(ctx, ln, out.dial, target, logger)
 	})
 	g.Go(func() error {
-		return serveUDPForward(ctx, udpConn, listenPacket, target, logger)
+		return serveUDPForward(ctx, udpConn, out, target, logger)
 	})
 	return g.Wait()
 }
@@ -138,8 +131,8 @@ func serveTCPForward(ctx context.Context, ln net.Listener, dial dialFunc, target
 	}
 }
 
-func serveUDPForward(ctx context.Context, udpConn *net.UDPConn, listenPacket listenPacketFunc, target string, logger *log.Logger) error {
-	relay := newUDPRelay(udpConn, listenPacket, false, logger)
+func serveUDPForward(ctx context.Context, udpConn *net.UDPConn, out routes, target string, logger *log.Logger) error {
+	relay := newUDPRelay(udpConn, out, false, logger)
 	defer relay.closeAll()
 
 	buf := make([]byte, maxUDPPayload)
@@ -369,42 +362,48 @@ type udpTargetAddr string
 func (udpTargetAddr) Network() string  { return "udp" }
 func (a udpTargetAddr) String() string { return string(a) }
 
-// udpRelay gives each local UDP peer one unconnected tunnel socket for all of its
-// targets.
+// udpRelay gives each local UDP peer one unconnected socket per route for all of
+// its targets.
 type udpRelay struct {
-	udpConn      *net.UDPConn
-	listenPacket listenPacketFunc
-	socks5       bool // prefix replies with a SOCKS5 UDP header
-	logger       *log.Logger
+	udpConn *net.UDPConn
+	out     routes
+	socks5  bool // prefix replies with a SOCKS5 UDP header
+	logger  *log.Logger
 
 	mu       sync.Mutex
-	sessions map[netip.AddrPort]net.PacketConn
+	sessions map[udpSession]net.PacketConn
 }
 
-func newUDPRelay(udpConn *net.UDPConn, listenPacket listenPacketFunc, socks5 bool, logger *log.Logger) *udpRelay {
+type udpSession struct {
+	peer netip.AddrPort
+	via  *route
+}
+
+func newUDPRelay(udpConn *net.UDPConn, out routes, socks5 bool, logger *log.Logger) *udpRelay {
 	return &udpRelay{
-		udpConn:      udpConn,
-		listenPacket: listenPacket,
-		socks5:       socks5,
-		logger:       logger,
-		sessions:     make(map[netip.AddrPort]net.PacketConn),
+		udpConn:  udpConn,
+		out:      out,
+		socks5:   socks5,
+		logger:   logger,
+		sessions: make(map[udpSession]net.PacketConn),
 	}
 }
 
 // send runs on the socket's read loop, so it relies on listenPacket and WriteTo
 // not waiting for the tunnel to connect.
 func (r *udpRelay) send(ctx context.Context, peer netip.AddrPort, target string, payload []byte) {
+	session := udpSession{peer, r.out.pick("udp", target)}
 	r.mu.Lock()
-	pc := r.sessions[peer]
+	pc := r.sessions[session]
 	if pc == nil {
 		var err error
-		if pc, err = r.listenPacket(ctx); err != nil {
+		if pc, err = session.via.listenPacket(ctx); err != nil {
 			r.mu.Unlock()
 			r.logger.Printf("udp listen packet: %v", err)
 			return
 		}
-		r.sessions[peer] = pc
-		go r.pumpReplies(peer, pc)
+		r.sessions[session] = pc
+		go r.pumpReplies(session, pc)
 	}
 	r.mu.Unlock()
 	_ = pc.SetReadDeadline(time.Now().Add(udpIdleTimeout))
@@ -414,11 +413,11 @@ func (r *udpRelay) send(ctx context.Context, peer netip.AddrPort, target string,
 	}
 }
 
-func (r *udpRelay) pumpReplies(peer netip.AddrPort, pc net.PacketConn) {
+func (r *udpRelay) pumpReplies(session udpSession, pc net.PacketConn) {
 	defer func() {
 		r.mu.Lock()
-		if r.sessions[peer] == pc {
-			delete(r.sessions, peer)
+		if r.sessions[session] == pc {
+			delete(r.sessions, session)
 		}
 		r.mu.Unlock()
 		_ = pc.Close()
@@ -438,7 +437,7 @@ func (r *udpRelay) pumpReplies(peer netip.AddrPort, pc net.PacketConn) {
 			framed = append(framed, reply...)
 			reply = framed
 		}
-		if _, err := r.udpConn.WriteToUDPAddrPort(reply, peer); err != nil {
+		if _, err := r.udpConn.WriteToUDPAddrPort(reply, session.peer); err != nil {
 			return
 		}
 	}
@@ -448,9 +447,9 @@ func (r *udpRelay) pumpReplies(peer netip.AddrPort, pc net.PacketConn) {
 func (r *udpRelay) closePeers(match func(netip.Addr) bool) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	for peer, pc := range r.sessions {
-		if match(peer.Addr().Unmap()) {
-			delete(r.sessions, peer)
+	for session, pc := range r.sessions {
+		if match(session.peer.Addr().Unmap()) {
+			delete(r.sessions, session)
 			_ = pc.Close()
 		}
 	}

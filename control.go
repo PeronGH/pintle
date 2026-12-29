@@ -38,7 +38,7 @@ type ConnGroup struct {
 type lineConfig struct {
 	POPs       []POP
 	ConnGroups []ConnGroup // pa only
-	Rules      any         // routing rules as the control plane sent them
+	Rules      rawRules
 }
 
 var tunnelLines = []string{"ia", "ga", "pa"}
@@ -239,21 +239,17 @@ func (c *controlClient) fetchLines(ctx context.Context, lines []string) (map[str
 }
 
 func (c *controlClient) fetchIA(ctx context.Context) (lineConfig, error) {
-	type rules struct {
-		RedirectNets json.RawMessage `json:"redirect_nets,omitempty"`
-		IgnoreNets   json.RawMessage `json:"ignore_nets,omitempty"`
-	}
 	type config struct {
 		L1ProxyServers []struct {
 			Host string `json:"host"`
 		} `json:"l1_proxy_servers"`
-		rules
+		rawRules
 	}
 	cfg, err := callAPI[config](ctx, c, http.MethodGet, "/api/agent/v1/configs/ia", nil)
 	if err != nil {
 		return lineConfig{}, err
 	}
-	out := lineConfig{Rules: cfg.rules}
+	out := lineConfig{Rules: cfg.rawRules}
 	for _, s := range cfg.L1ProxyServers {
 		if h := strings.TrimSpace(s.Host); h != "" {
 			out.POPs = append(out.POPs, POP{Server: h})
@@ -271,15 +267,9 @@ func (c *controlClient) fetchGA(ctx context.Context) (lineConfig, error) {
 			Region string `json:"region"`
 		} `json:"pops"`
 	}
-	type rules struct {
-		GlobalAccelerateConfig json.RawMessage `json:"global_accelerate_config,omitempty"`
-		ACCApps                json.RawMessage `json:"acc_apps,omitempty"`
-		BypassApps             json.RawMessage `json:"bypass_apps,omitempty"`
-		BlockApps              json.RawMessage `json:"block_apps,omitempty"`
-	}
 	type config struct {
 		GAClusters []gaCluster `json:"ga_clusters"`
-		rules
+		rawRules
 	}
 	cfg, err := callAPI[config](ctx, c, http.MethodGet, "/api/agent/v1/configs/ia_ga_config", nil)
 	if err != nil {
@@ -288,7 +278,7 @@ func (c *controlClient) fetchGA(ctx context.Context) (lineConfig, error) {
 	slices.SortStableFunc(cfg.GAClusters, func(a, b gaCluster) int {
 		return cmp.Compare(b.Priority, a.Priority)
 	})
-	out := lineConfig{Rules: cfg.rules}
+	out := lineConfig{Rules: cfg.rawRules}
 	for _, cl := range cfg.GAClusters {
 		for _, p := range cl.POPs {
 			if h := strings.TrimSpace(p.Server); h != "" {
@@ -314,15 +304,11 @@ type popCluster struct {
 }
 
 func (c *controlClient) fetchPA(ctx context.Context) (lineConfig, error) {
-	type rules struct {
-		RedirectNets json.RawMessage `json:"redirect_nets,omitempty"`
-		IgnoreNets   json.RawMessage `json:"ignore_nets,omitempty"`
-	}
 	type config struct {
 		DefaultConfig struct {
 			POPClusters []popCluster `json:"pop_clusters"`
 			ConnGroups  []ConnGroup  `json:"conn_groups"`
-			rules
+			rawRules
 		} `json:"default_config"`
 	}
 	resp, err := callAPI[config](ctx, c, http.MethodPost, "/api/agent/v1/configs/pa_v3", nil)
@@ -333,7 +319,7 @@ func (c *controlClient) fetchPA(ctx context.Context) (lineConfig, error) {
 	slices.SortStableFunc(cfg.POPClusters, func(a, b popCluster) int {
 		return cmp.Compare(b.Priority, a.Priority)
 	})
-	out := lineConfig{ConnGroups: cfg.ConnGroups, Rules: cfg.rules}
+	out := lineConfig{ConnGroups: cfg.ConnGroups, Rules: cfg.rawRules}
 	for _, cl := range cfg.POPClusters {
 		for _, s := range cl.Servers {
 			if h := strings.TrimSpace(s.Host); h != "" {

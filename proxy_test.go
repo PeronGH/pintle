@@ -126,7 +126,7 @@ func TestMixedProxySocks5AndHTTP(t *testing.T) {
 		return listenEchoPacket(ctx)
 	}
 	go func() {
-		done <- serveMixedProxy(ctx, ln, udpConn, dialFakeTarget, listenPacket, log.New(t.Output(), "", 0))
+		done <- serveMixedProxy(ctx, ln, udpConn, routes{{dial: dialFakeTarget, listenPacket: listenPacket}}, log.New(t.Output(), "", 0))
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -328,7 +328,7 @@ func TestServeForwardTCPAndUDP(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() {
-		done <- serveForward(ctx, ln, udpConn, dialFakeTarget, listenEchoPacket, "db.internal:5432", log.New(t.Output(), "", 0))
+		done <- serveForward(ctx, ln, udpConn, routes{{dial: dialFakeTarget, listenPacket: listenEchoPacket}}, "db.internal:5432", log.New(t.Output(), "", 0))
 	}()
 	t.Cleanup(func() {
 		cancel()
@@ -379,10 +379,10 @@ func TestServeReturnsWhenOneSocketFails(t *testing.T) {
 	logger := log.New(t.Output(), "", 0)
 	for name, serve := range map[string]func(net.Listener, *net.UDPConn) error{
 		"mixed": func(ln net.Listener, udpConn *net.UDPConn) error {
-			return serveMixedProxy(t.Context(), ln, udpConn, dialFakeTarget, listenEchoPacket, logger)
+			return serveMixedProxy(t.Context(), ln, udpConn, routes{{dial: dialFakeTarget, listenPacket: listenEchoPacket}}, logger)
 		},
 		"forward": func(ln net.Listener, udpConn *net.UDPConn) error {
-			return serveForward(t.Context(), ln, udpConn, dialFakeTarget, listenEchoPacket, "db.internal:5432", logger)
+			return serveForward(t.Context(), ln, udpConn, routes{{dial: dialFakeTarget, listenPacket: listenEchoPacket}}, "db.internal:5432", logger)
 		},
 	} {
 		t.Run(name, func(t *testing.T) {

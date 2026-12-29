@@ -55,24 +55,33 @@ func newListenCmd(authPath *string) *cobra.Command {
 	var opts listenOptions
 
 	cmd := &cobra.Command{
-		Use:   "listen <listen>=<line>[:<groups>][@<server>][/<remote>]...",
+		Use:   "listen <listen>=<target>[+<target>...][/<remote>]...",
 		Short: "Listen on local ports forwarding over Yunshu POP tunnels",
 		Long: `Listen on one or more local ports (TCP and UDP) forwarding over Yunshu POP tunnels.
 
-Each argument has the form <listen>=<line>[:<groups>][@<server>][/<remote>]:
+Each argument has the form <listen>=<target>[+<target>...][/<remote>]:
   <listen>  local port (e.g. 1080 -> 127.0.0.1:1080), host:port, or "system"
+  <target>  <line>[:<groups>][@<server>], or "direct" to bypass the tunnels
   <line>    tunnel line: ia, ga, or pa
   <groups>  optional comma-separated PA connection group names or IDs (pa only)
   <server>  optional POP server override (defaults to fastest TLS handshake)
   <remote>  optional host:port for direct TCP+UDP forwarding (omit for mixed SOCKS5+HTTP proxy with UDP associate)
 
-Listeners sharing the same <line>, <groups>, and <server> reuse a single tunnel.
+Equal targets reuse a single tunnel.
+
+With several targets, each takes what its line's rules cover (see "pintle rules"), in order,
+and the last one takes everything else. The rules are loaded once at startup:
+  - A target is taken if redirect_nets or acc_apps cover it and ignore_nets or bypass_apps do not.
+    Other rules have no effect, so ga takes only its acc_apps unless it comes last.
+  - Domain rules need the client to send host names (e.g. socks5h), and IP rules only match
+    literal addresses, because pintle does not resolve names to match rules.
 
 "system" listens on a free local port and registers it as the current user's system proxy.
 On exit the system proxy is turned off; earlier settings are not restored. If pintle was
 killed, run it again to replace or clear what it left behind. macOS needs an admin account.`,
 		Example: `  pintle listen 1080=ga 1081=pa
-  pintle listen system=ga 1081=pa
+  pintle listen system=pa+ga
+  pintle listen system=pa:us+direct 1081=ga
   pintle listen 1081=pa 1082=pa:us 1083=pa:hk
   pintle listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443`,
 		Args: cobra.MinimumNArgs(1),
@@ -255,7 +264,7 @@ func newRulesCmd(authPath *string) *cobra.Command {
 			if err != nil {
 				fmt.Fprintln(cmd.ErrOrStderr(), "warning:", err)
 			}
-			rules := make(map[string]any, len(configs))
+			rules := make(map[string]rawRules, len(configs))
 			for line, cfg := range configs {
 				rules[line] = cfg.Rules
 			}
@@ -319,10 +328,25 @@ type tunnelOptions struct {
 // systemListen is the listen address that registers the listener as the system proxy.
 const systemListen = "system"
 
+// directLine is the listen target that bypasses the tunnels.
+const directLine = "direct"
+
+// targetChain lists where a listener sends traffic: each target takes what its
+// line's rules cover, and the last one takes the rest.
+type targetChain []tunnelTarget
+
+func (c targetChain) String() string {
+	names := make([]string, len(c))
+	for i, target := range c {
+		names[i] = target.String()
+	}
+	return strings.Join(names, "+")
+}
+
 type listenSpec struct {
-	Listen string // host:port or systemListen
-	Target tunnelTarget
-	Remote string
+	Listen  string // host:port or systemListen
+	Targets targetChain
+	Remote  string
 }
 
 type listenOptions struct {
@@ -352,37 +376,27 @@ func parseListenSpecs(args []string) ([]listenSpec, error) {
 func parseListenSpec(raw string) (listenSpec, error) {
 	listenPart, rhs, ok := strings.Cut(raw, "=")
 	if !ok {
-		return listenSpec{}, fmt.Errorf("invalid spec %q (expected <listen>=<line>[@<server>][/<remote>])", raw)
+		return listenSpec{}, fmt.Errorf("invalid spec %q (expected <listen>=<target>[+<target>...][/<remote>])", raw)
 	}
 	listenAddr, err := parseListenAddr(listenPart)
 	if err != nil {
 		return listenSpec{}, fmt.Errorf("invalid spec %q: %w", raw, err)
 	}
 
-	var targetPart, remote string
-	if _, rest, hasAt := strings.Cut(rhs, "@"); hasAt {
-		searchFrom := 0
-		if i := strings.Index(rest, "://"); i >= 0 {
-			searchFrom = i + 3
-		}
-		targetPart = rhs
-		if rel := strings.IndexByte(rest[searchFrom:], '/'); rel >= 0 {
-			idx := len(rhs) - len(rest) + searchFrom + rel
-			targetPart = rhs[:idx]
-			remote = rhs[idx+1:]
-			if remote == "" {
-				return listenSpec{}, fmt.Errorf("invalid spec %q: empty remote target", raw)
-			}
-		}
-	} else {
-		var hasSlash bool
-		targetPart, remote, hasSlash = strings.Cut(rhs, "/")
-		if hasSlash && remote == "" {
+	// The remote starts at the first slash after any server URL's "://".
+	hostStart := 0
+	if i := strings.LastIndex(rhs, "://"); i >= 0 {
+		hostStart = i + len("://")
+	}
+	chain, remote := rhs, ""
+	if i := strings.IndexByte(rhs[hostStart:], '/'); i >= 0 {
+		chain, remote = rhs[:hostStart+i], rhs[hostStart+i+1:]
+		if remote == "" {
 			return listenSpec{}, fmt.Errorf("invalid spec %q: empty remote target", raw)
 		}
 	}
 
-	target, err := parseTunnelTarget(targetPart)
+	targets, err := parseTargetChain(chain)
 	if err != nil {
 		return listenSpec{}, fmt.Errorf("invalid spec %q: %w", raw, err)
 	}
@@ -396,10 +410,29 @@ func parseListenSpec(raw string) (listenSpec, error) {
 		}
 	}
 	return listenSpec{
-		Listen: listenAddr,
-		Target: target,
-		Remote: remote,
+		Listen:  listenAddr,
+		Targets: targets,
+		Remote:  remote,
 	}, nil
+}
+
+func parseTargetChain(raw string) (targetChain, error) {
+	parts := strings.Split(raw, "+")
+	chain := make(targetChain, len(parts))
+	for i, part := range parts {
+		if part == directLine {
+			if i < len(parts)-1 {
+				return nil, fmt.Errorf("%q takes all remaining traffic, so it must come last", directLine)
+			}
+			chain[i].Line = directLine
+			continue
+		}
+		var err error
+		if chain[i], err = parseTunnelTarget(part); err != nil {
+			return nil, err
+		}
+	}
+	return chain, nil
 }
 
 func parseTunnelTarget(raw string) (tunnelTarget, error) {
@@ -467,8 +500,10 @@ func runListen(ctx context.Context, opts listenOptions) error {
 				return fmt.Errorf("clear system proxy: %w", err)
 			}
 		}
-		if !slices.Contains(targets, spec.Target) {
-			targets = append(targets, spec.Target)
+		for _, target := range spec.Targets {
+			if target.Line != directLine && !slices.Contains(targets, target) {
+				targets = append(targets, target)
+			}
 		}
 	}
 	clients, err := newTunnelClients(ctx, opts.tunnelOptions, targets)
@@ -479,6 +514,7 @@ func runListen(ctx context.Context, opts listenOptions) error {
 	type boundListener struct {
 		ln   net.Listener
 		udp  *net.UDPConn
+		out  routes
 		spec listenSpec
 	}
 	bound := make([]boundListener, 0, len(opts.Specs))
@@ -489,6 +525,22 @@ func runListen(ctx context.Context, opts listenOptions) error {
 		}
 	}
 	for _, spec := range opts.Specs {
+		out := make(routes, len(spec.Targets))
+		for i, target := range spec.Targets {
+			if target.Line == directLine {
+				out[i] = directRoute
+				continue
+			}
+			client := clients[slices.Index(targets, target)]
+			out[i] = route{dial: client.DialContext, listenPacket: client.ListenPacket}
+			if i == len(out)-1 {
+				continue // takes the rest whatever its rules
+			}
+			if out[i].rules, err = client.rules.parse(); err != nil {
+				closeBound()
+				return fmt.Errorf("parse %s rules: %w", target.Line, err)
+			}
+		}
 		addr := spec.Listen
 		if addr == systemListen {
 			addr = "127.0.0.1:0"
@@ -505,7 +557,7 @@ func runListen(ctx context.Context, opts listenOptions) error {
 			closeBound()
 			return err
 		}
-		bound = append(bound, boundListener{ln: ln, udp: udpConn, spec: spec})
+		bound = append(bound, boundListener{ln: ln, udp: udpConn, out: out, spec: spec})
 	}
 
 	logger := log.New(io.Discard, "", 0)
@@ -515,16 +567,15 @@ func runListen(ctx context.Context, opts listenOptions) error {
 
 	g, ctx := errgroup.WithContext(ctx)
 	for _, b := range bound {
-		client := clients[slices.Index(targets, b.spec.Target)]
 		if b.spec.Remote == "" {
-			log.Printf("listening on %s (%s, SOCKS5+HTTP, TCP+UDP)", b.ln.Addr(), b.spec.Target)
+			log.Printf("listening on %s (%s, SOCKS5+HTTP, TCP+UDP)", b.ln.Addr(), b.spec.Targets)
 			g.Go(func() error {
-				return serveMixedProxy(ctx, b.ln, b.udp, client.DialContext, client.ListenPacket, logger)
+				return serveMixedProxy(ctx, b.ln, b.udp, b.out, logger)
 			})
 		} else {
-			log.Printf("listening on %s -> %s (%s, TCP+UDP)", b.ln.Addr(), b.spec.Remote, b.spec.Target)
+			log.Printf("listening on %s -> %s (%s, TCP+UDP)", b.ln.Addr(), b.spec.Remote, b.spec.Targets)
 			g.Go(func() error {
-				return serveForward(ctx, b.ln, b.udp, client.DialContext, client.ListenPacket, b.spec.Remote, logger)
+				return serveForward(ctx, b.ln, b.udp, b.out, b.spec.Remote, logger)
 			})
 		}
 	}
@@ -559,8 +610,13 @@ func holdSystemProxy(ctx context.Context, addr string) error {
 	return nil
 }
 
+type tunnelClient struct {
+	*chclient.Client
+	rules rawRules
+}
+
 // newTunnelClients returns an unstarted client for each target.
-func newTunnelClients(ctx context.Context, opts tunnelOptions, targets []tunnelTarget) ([]*chclient.Client, error) {
+func newTunnelClients(ctx context.Context, opts tunnelOptions, targets []tunnelTarget) ([]tunnelClient, error) {
 	auth, err := loadAuth(opts.AuthPath)
 	if err != nil {
 		return nil, err
@@ -594,11 +650,14 @@ func newTunnelClients(ctx context.Context, opts tunnelOptions, targets []tunnelT
 		return nil, err
 	}
 
-	clients := make([]*chclient.Client, len(targets))
+	clients := make([]tunnelClient, len(targets))
 	for i, target := range targets {
-		if clients[i], err = newTunnelClient(cc, opts, target, configs[target.Line], userAttr); err != nil {
+		cfg := configs[target.Line]
+		client, err := newTunnelClient(cc, opts, target, cfg, userAttr)
+		if err != nil {
 			return nil, err
 		}
+		clients[i] = tunnelClient{client, cfg.Rules}
 	}
 	return clients, nil
 }
