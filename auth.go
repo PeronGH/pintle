@@ -8,7 +8,11 @@ import (
 	"path/filepath"
 )
 
-const defaultAuthFile = "pintle-auth.json"
+// defaultAuthPath is relative if the user has no config directory.
+func defaultAuthPath() string {
+	dir, _ := os.UserConfigDir()
+	return filepath.Join(dir, "pintle", "auth.json")
+}
 
 // Auth holds the persisted login credentials.
 type Auth struct {

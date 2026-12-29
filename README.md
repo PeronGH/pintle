@@ -7,7 +7,7 @@ Lightweight unofficial CLI client for EagleCloud Yunshu Chisel-derived POP tunne
 Install with `brew install PeronGH/tap/pintle` or `go install github.com/PeronGH/pintle@latest`, or download a binary from the [latest release](https://github.com/PeronGH/pintle/releases/latest). Every push to `main` is released.
 
 ```bash
-# Authenticate via browser SSO and write ./pintle-auth.json (mode 0600)
+# Authenticate via browser SSO and save the session in your user config directory (see --auth)
 pintle login --server https://ztna.example.com:8443 --corp acme
 
 # Listen on one or more local ports (TCP and UDP on each port: <listen>=<line>[:<groups>][@<server>][+...][/<remote>])

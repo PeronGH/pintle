@@ -46,7 +46,7 @@ func newRootCmd() *cobra.Command {
 		SilenceErrors: true,
 	}
 
-	rootCmd.PersistentFlags().StringVar(&authPath, "auth", defaultAuthFile, "path to auth JSON file")
+	rootCmd.PersistentFlags().StringVar(&authPath, "auth", defaultAuthPath(), "path to auth JSON file")
 	rootCmd.AddCommand(newListenCmd(&authPath), newPingCmd(&authPath), newLoginCmd(&authPath), newServersCmd(&authPath), newRulesCmd(&authPath), newNACCmd(&authPath))
 	return rootCmd
 }

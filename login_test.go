@@ -116,7 +116,7 @@ func TestLoginReuseSession(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			checks.Store(0)
-			authPath := filepath.Join(t.TempDir(), defaultAuthFile)
+			authPath := filepath.Join(t.TempDir(), "auth.json")
 			want := Auth{ControlServer: srv.URL, CorpCode: "acme", DeviceID: "dev-1", SourceID: "src-1", Token: tc.token}
 			if err := saveAuth(authPath, &want); err != nil {
 				t.Fatal(err)
@@ -141,7 +141,7 @@ func TestLoginReuseSession(t *testing.T) {
 }
 
 func TestSaveAuthIsPrivate(t *testing.T) {
-	path := filepath.Join(t.TempDir(), defaultAuthFile)
+	path := filepath.Join(t.TempDir(), "auth.json")
 	if err := saveAuth(path, &Auth{Token: "secret"}); err != nil {
 		t.Fatal(err)
 	}
