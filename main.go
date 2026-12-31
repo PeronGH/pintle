@@ -243,8 +243,14 @@ func newWhoamiCmd(authPath *string) *cobra.Command {
 	}
 }
 
+func writeJSON(w io.Writer, v any) error {
+	enc := json.NewEncoder(w)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
+}
+
 func newDeviceCmd(authPath *string) *cobra.Command {
-	return &cobra.Command{
+	cmd := &cobra.Command{
 		Use:   "device",
 		Short: "Show how the control plane sees this device (raw JSON)",
 		Args:  cobra.NoArgs,
@@ -262,11 +268,11 @@ func newDeviceCmd(authPath *string) *cobra.Command {
 				wg      sync.WaitGroup
 				attr    json.RawMessage
 				attrErr error
-				term    json.RawMessage
+				terms   []json.RawMessage
 				termErr error
 			)
 			wg.Go(func() { attr, attrErr = cc.fetchUserAttr(cmd.Context()) })
-			wg.Go(func() { term, termErr = cc.fetchSelfTerminal(cmd.Context()) })
+			wg.Go(func() { terms, termErr = cc.fetchTerminals(cmd.Context()) })
 			wg.Wait()
 
 			if attrErr != nil && termErr != nil {
@@ -280,13 +286,36 @@ func newDeviceCmd(authPath *string) *cobra.Command {
 				Terminal   json.RawMessage `json:"terminal,omitempty"`
 			}{
 				Attributes: attr,
-				Terminal:   term,
+				Terminal:   selectSelfTerminal(terms, cc.deviceID),
 			}
-			enc := json.NewEncoder(cmd.OutOrStdout())
-			enc.SetIndent("", "  ")
-			return enc.Encode(out)
+			return writeJSON(cmd.OutOrStdout(), out)
 		},
 	}
+
+	cmd.AddCommand(&cobra.Command{
+		Use:   "list",
+		Short: "List all devices registered to the account (raw JSON)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			auth, err := loadAuth(*authPath)
+			if err != nil {
+				return err
+			}
+			cc, err := auth.controlClient()
+			if err != nil {
+				return err
+			}
+			terms, err := cc.fetchTerminals(cmd.Context())
+			if err != nil {
+				return err
+			}
+			if terms == nil {
+				terms = []json.RawMessage{}
+			}
+			return writeJSON(cmd.OutOrStdout(), terms)
+		},
+	})
+	return cmd
 }
 
 func newServersCmd(authPath *string) *cobra.Command {
@@ -361,9 +390,7 @@ func newRulesCmd(authPath *string) *cobra.Command {
 			for line, cfg := range configs {
 				rules[line] = cfg.Rules
 			}
-			enc := json.NewEncoder(cmd.OutOrStdout())
-			enc.SetIndent("", "  ")
-			return enc.Encode(rules)
+			return writeJSON(cmd.OutOrStdout(), rules)
 		},
 	}
 }
@@ -388,9 +415,7 @@ func newNACCmd(authPath *string) *cobra.Command {
 			if err != nil {
 				return err
 			}
-			enc := json.NewEncoder(cmd.OutOrStdout())
-			enc.SetIndent("", "  ")
-			return enc.Encode(profile)
+			return writeJSON(cmd.OutOrStdout(), profile)
 		},
 	}
 

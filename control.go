@@ -217,7 +217,7 @@ func (c *controlClient) fetchUserInfo(ctx context.Context) (userInfo, error) {
 	return callAPI[userInfo](ctx, c, http.MethodGet, "/innerApi/v1/idp/userinfo", nil)
 }
 
-func (c *controlClient) fetchSelfTerminal(ctx context.Context) (json.RawMessage, error) {
+func (c *controlClient) fetchTerminals(ctx context.Context) ([]json.RawMessage, error) {
 	type list struct {
 		Terminals []json.RawMessage `json:"terminals"`
 	}
@@ -225,8 +225,12 @@ func (c *controlClient) fetchSelfTerminal(ctx context.Context) (json.RawMessage,
 	if err != nil {
 		return nil, err
 	}
+	return resp.Terminals, nil
+}
+
+func selectSelfTerminal(terminals []json.RawMessage, deviceID string) json.RawMessage {
 	var bySN json.RawMessage
-	for _, raw := range resp.Terminals {
+	for _, raw := range terminals {
 		var meta struct {
 			IsSelf int    `json:"is_self"`
 			DevSN  string `json:"dev_sn"`
@@ -235,13 +239,13 @@ func (c *controlClient) fetchSelfTerminal(ctx context.Context) (json.RawMessage,
 			continue
 		}
 		if meta.IsSelf == 1 {
-			return raw, nil
+			return raw
 		}
-		if meta.DevSN == c.deviceID {
+		if meta.DevSN == deviceID {
 			bySN = raw
 		}
 	}
-	return bySN, nil
+	return bySN
 }
 
 func (c *controlClient) fetchLine(ctx context.Context, line string) (lineConfig, error) {

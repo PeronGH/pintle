@@ -38,7 +38,7 @@ func TestFetchUserAttr(t *testing.T) {
 	}
 }
 
-func TestFetchUserInfoAndSelfTerminal(t *testing.T) {
+func TestFetchUserInfoAndTerminals(t *testing.T) {
 	srv := serveJSON(t, map[string]string{
 		"GET /innerApi/v1/idp/userinfo": `{"code":200,"data":{"employee_id":"emp_1","user_name":"Alice","email":"alice@example.com","departments":[{"name":"eng"}]}}`,
 		"GET /innerApi/v1/spaController/terminal/ops/getDeviceList": `{"code":200,"data":{"terminals":[` +
@@ -54,10 +54,13 @@ func TestFetchUserInfoAndSelfTerminal(t *testing.T) {
 	if err != nil || info.UserName != "Alice" || info.Email != "alice@example.com" || len(info.Departments) != 1 || info.Departments[0].Name != "eng" {
 		t.Fatalf("fetchUserInfo = %+v, err=%v", info, err)
 	}
-	term, err := cc.fetchSelfTerminal(t.Context())
+	terms, err := cc.fetchTerminals(t.Context())
+	if err != nil || len(terms) != 2 {
+		t.Fatalf("fetchTerminals = %d, err=%v", len(terms), err)
+	}
 	want := `{"dev_sn":"dev-1","is_self":1,"te_name":"my-box","extra":42}`
-	if err != nil || string(term) != want {
-		t.Fatalf("fetchSelfTerminal = %s, err=%v; want %s", term, err, want)
+	if got := selectSelfTerminal(terms, cc.deviceID); string(got) != want {
+		t.Fatalf("selectSelfTerminal = %s; want %s", got, want)
 	}
 }
 
