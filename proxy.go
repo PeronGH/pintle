@@ -49,6 +49,7 @@ func serveMixedProxy(ctx context.Context, ln net.Listener, udpConn *net.UDPConn,
 	}
 	httpLn := httpListener{Listener: ln, conns: make(chan net.Conn), done: ctx.Done()}
 	go func() { _ = httpServer.Serve(httpLn) }()
+	defer httpServer.Close()
 
 	relay := newUDPRelay(udpConn, out, true, logger)
 	defer relay.closeAll()
