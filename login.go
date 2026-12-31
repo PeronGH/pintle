@@ -90,6 +90,8 @@ func openBrowser(rawURL string) {
 	switch runtime.GOOS {
 	case "darwin":
 		cmd = exec.Command("open", rawURL)
+	case "windows":
+		cmd = exec.Command("rundll32", "url.dll,FileProtocolHandler", rawURL)
 	case "linux":
 		if os.Getenv("DISPLAY") == "" && os.Getenv("WAYLAND_DISPLAY") == "" {
 			return
