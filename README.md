@@ -29,7 +29,7 @@ pintle listen 1080=pa+ga 1081=pa+direct
 # Register a listener as the system proxy until exit (no root; macOS needs an admin account)
 pintle listen system=pa+ga
 
-# Control a proxy on 127.0.0.1:1080 from a system tray icon, detached from the terminal
+# Control the system proxy from a tray icon, detached from the terminal
 pintle tray
 
 # Send ICMPv4 echo requests through a POP tunnel

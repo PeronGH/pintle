@@ -17,9 +17,6 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// trayListen is fixed so that the system proxy stays valid when the route changes.
-const trayListen = "127.0.0.1:1080"
-
 // trayRoutes send what PA's rules cover to PA and the rest elsewhere.
 var trayRoutes = []struct{ label, rest string }{
 	{"PA+Direct", directLine},
@@ -35,18 +32,18 @@ func newTrayCmd(authPath *string) *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "tray",
-		Short: "Control a local proxy from a system tray icon",
-		Long: `Serve a mixed SOCKS5+HTTP proxy on ` + trayListen + `, controlled from a system tray icon.
+		Short: "Control the system proxy from a tray icon",
+		Long: `Control the system proxy from a tray icon.
 
-The command returns once the tray runs in the background. Its menu shows the latest log
-message, chooses the route, registers the proxy as the system proxy, and logs in again with
-the saved settings. The routes work like the targets of "pintle listen". Each line picks its
-fastest node unless one is pinned. The tray starts on the first route with no node pinned.
+The command returns once the tray runs in the background. Choosing a route in its menu works
+like "pintle listen system=<route>", and Off, the initial choice, stops that. Each line picks
+its fastest node unless one is pinned. The menu also shows the latest log message and the
+state of each line in use, and logs in again with the saved settings.
 
 Changing the route or a node it uses drops open connections. Choosing Off, logging in again,
 and quitting turn the system proxy off; earlier settings are not restored. If pintle was
-killed, which logging out of the desktop may do, tick and untick "System proxy" to clear what
-it left behind.`,
+killed, which logging out of the desktop may do, choose a route and then Off to clear what it
+left behind. macOS needs an admin account.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if _, err := loadAuth(*authPath); err != nil {
@@ -87,14 +84,14 @@ func runTray(ctx context.Context, authPath string) error {
 		login:    make(chan struct{}, 1),
 	}
 
-	status := menu.Add("Starting...", nil)
+	status := menu.Add("pintle", nil)
 	status.SetDisabled(true)
 	menu.AddSeparator()
 	t.off = menu.AddRadio("route", "Off", notify(t.changed))
 	for _, route := range trayRoutes {
 		t.routes = append(t.routes, menu.AddRadio("route", route.label, notify(t.changed)))
 	}
-	t.routes[0].SetChecked(true)
+	t.off.SetChecked(true)
 	menu.AddSeparator()
 	for _, line := range []string{"pa", "ga", "ia"} {
 		nodes := systray.NewMenu()
@@ -106,8 +103,6 @@ func runTray(ctx context.Context, authPath string) error {
 		}
 		t.lines[line].item = menu.AddSubmenu(t.lines[line].label, nodes)
 	}
-	menu.AddSeparator()
-	t.system = menu.AddCheckbox("System proxy", false, notify(t.changed))
 	menu.AddSeparator()
 	menu.Add("Log in again", notify(t.login))
 	menu.Add("Quit", quit)
@@ -164,7 +159,6 @@ type trayControl struct {
 	off      *systray.MenuItem
 	lines    map[string]*trayLine
 	redraw   func() // shows items added to submenus
-	system   *systray.MenuItem
 	changed  chan struct{}
 	login    chan struct{}
 }
@@ -188,7 +182,7 @@ func (t *trayControl) selected() targetChain {
 	return chain
 }
 
-// serve runs the proxy over chain and shows the state of its tunnels.
+// serve runs the system proxy over chain and shows the state of its tunnels.
 func (t *trayControl) serve(ctx context.Context, chain targetChain) error {
 	for _, target := range chain {
 		if line := t.lines[target.Line]; line != nil {
@@ -208,7 +202,7 @@ func (t *trayControl) serve(ctx context.Context, chain targetChain) error {
 				t.lines[line].showState("reconnecting: " + reason)
 			},
 		},
-		Specs: []listenSpec{{Listen: trayListen, Targets: chain}},
+		Specs: []listenSpec{{Listen: systemListen, Targets: chain}},
 	})
 }
 
@@ -244,35 +238,29 @@ func (t *trayControl) addNodes(configs map[string]lineConfig) {
 
 func (t *trayControl) run(ctx context.Context) {
 	var (
-		session   task // serves the current route or logs in
-		loggingIn bool
-		current   targetChain // selected when the session started
-		system    task        // holds the system proxy
-		nodes     task        // fetches configs
-		configs   map[string]lineConfig
+		session task        // serves the current route or logs in
+		current targetChain // selected when the session started
+		nodes   task        // fetches configs
+		configs map[string]lineConfig
 	)
 	defer nodes.stop()
 	defer session.stop()
-	defer system.stop()
+	loadNodes := func() {
+		nodes.stop()
+		nodes.start(ctx, func(ctx context.Context) (err error) {
+			configs, err = t.fetchNodes(ctx)
+			return err
+		})
+	}
+	loadNodes()
 	for {
 		if selected := t.selected(); !slices.Equal(selected, current) {
 			session.stop()
-			current, loggingIn = selected, false
+			current = selected
 			if selected != nil {
 				session.start(ctx, func(ctx context.Context) error { return t.serve(ctx, selected) })
-				nodes.stop()
-				nodes.start(ctx, func(ctx context.Context) (err error) {
-					configs, err = t.fetchNodes(ctx)
-					return err
-				})
+				loadNodes()
 			}
-		}
-		if !t.system.IsChecked() || current == nil || loggingIn {
-			system.stop()
-		} else if system.done == nil {
-			system.start(ctx, func(ctx context.Context) error {
-				return holdSystemProxy(ctx, trayListen)
-			})
 		}
 
 		select {
@@ -280,26 +268,20 @@ func (t *trayControl) run(ctx context.Context) {
 			return
 		case <-t.changed:
 		case <-t.login:
-			// The browser must not depend on a tunnel that may need this login.
-			system.stop()
-			session.stop()
-			loggingIn = true
+			session.stop() // the browser must not depend on a tunnel that may need this login
 			session.start(ctx, func(ctx context.Context) error {
 				return runLogin(ctx, t.authPath, loginOptions{Timeout: 5 * time.Minute, Force: true, Out: log.Writer()})
 			})
 		case <-session.done:
-			system.stop() // first, so that the menu keeps showing why the session failed
 			if session.stop() {
 				t.off.SetChecked(true)
+			} else {
+				loadNodes()
 			}
-			current, loggingIn = nil, false
+			current = nil
 		case <-nodes.done:
 			nodes.stop()
 			t.addNodes(configs)
-		case <-system.done:
-			if system.stop() {
-				t.system.SetChecked(false)
-			}
 		}
 	}
 }
