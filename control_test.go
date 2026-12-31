@@ -128,8 +128,9 @@ func TestFetchPOPs(t *testing.T) {
 			{Server: "https://ia1.example:2115"},
 			{Server: "https://ia2.example:2115"},
 		}},
-		{line: "ga", want: []POP{
+		{line: "ga", want: []POP{ // its own, then the other IA POPs
 			{Server: "https://ia2.example:2115", Region: "asia-sg"},
+			{Server: "https://ia1.example:2115"},
 		}},
 		{line: "pa", want: []POP{ // by priority
 			{Server: "https://pa-high.example:2117", Region: "sg", Cluster: "HIGH"},

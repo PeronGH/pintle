@@ -334,6 +334,8 @@ func (c *controlClient) fetchIA(ctx context.Context) (lineConfig, error) {
 	return out, nil
 }
 
+// fetchGA includes the IA POPs, which also serve GA although the control plane does
+// not list them for it.
 func (c *controlClient) fetchGA(ctx context.Context) (lineConfig, error) {
 	type gaCluster struct {
 		Priority int `json:"priority"`
@@ -346,7 +348,13 @@ func (c *controlClient) fetchGA(ctx context.Context) (lineConfig, error) {
 		GAClusters []gaCluster `json:"ga_clusters"`
 		rawRules
 	}
+	var (
+		wg sync.WaitGroup
+		ia lineConfig
+	)
+	wg.Go(func() { ia, _ = c.fetchIA(ctx) }) // GA works without the IA POPs
 	cfg, err := callAPI[config](ctx, c, http.MethodGet, "/api/agent/v1/configs/ia_ga_config", nil)
+	wg.Wait()
 	if err != nil {
 		return lineConfig{}, err
 	}
@@ -362,6 +370,11 @@ func (c *controlClient) fetchGA(ctx context.Context) (lineConfig, error) {
 					Region: strings.TrimSpace(p.Region),
 				})
 			}
+		}
+	}
+	for _, pop := range ia.POPs {
+		if !slices.ContainsFunc(out.POPs, func(p POP) bool { return p.Server == pop.Server }) {
+			out.POPs = append(out.POPs, pop)
 		}
 	}
 	return out, nil
