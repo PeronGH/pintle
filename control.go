@@ -217,6 +217,37 @@ func (c *controlClient) fetchUserInfo(ctx context.Context) (userInfo, error) {
 	return callAPI[userInfo](ctx, c, http.MethodGet, "/innerApi/v1/idp/userinfo", nil)
 }
 
+type portalURLs struct {
+	PortalAppWorkbenchURL string `json:"portal_app_workbench_url"`
+	AppWorkbenchURL       string `json:"app_workbench_url"`
+	SoftwareRepoURL       string `json:"software_repo_url"`
+	PermissionRequestURL  string `json:"permission_request_url"`
+	IsolationBoxURL       string `json:"isolation_box_url"`
+	GuestApplyURL         string `json:"guest_apply_url"`
+}
+
+func (p portalURLs) page(name string) string {
+	switch name {
+	case "", "workbench":
+		return cmp.Or(strings.TrimSpace(p.PortalAppWorkbenchURL), strings.TrimSpace(p.AppWorkbenchURL))
+	case "software":
+		return strings.TrimSpace(p.SoftwareRepoURL)
+	case "permission":
+		return strings.TrimSpace(p.PermissionRequestURL)
+	case "isolation":
+		return strings.TrimSpace(p.IsolationBoxURL)
+	case "guest":
+		return strings.TrimSpace(p.GuestApplyURL)
+	default:
+		return ""
+	}
+}
+
+func (c *controlClient) fetchPortalURLs(ctx context.Context) (portalURLs, error) {
+	q := url.Values{"sso_token_type": {"one_time_code"}}
+	return callAPI[portalURLs](ctx, c, http.MethodGet, "/api/agent/v1/corpInfo", q)
+}
+
 func (c *controlClient) fetchTerminals(ctx context.Context) ([]json.RawMessage, error) {
 	type list struct {
 		Terminals []json.RawMessage `json:"terminals"`

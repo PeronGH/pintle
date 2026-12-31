@@ -64,6 +64,43 @@ func TestFetchUserInfoAndTerminals(t *testing.T) {
 	}
 }
 
+func TestFetchPortalURLs(t *testing.T) {
+	srv := serveJSON(t, map[string]string{
+		"GET /api/agent/v1/corpInfo": `{"code":200,"data":{` +
+			`"app_workbench_url":"https://ztna.example/wb-fallback",` +
+			`"portal_app_workbench_url":"https://ztna.example/wb",` +
+			`"software_repo_url":"https://ztna.example/sw",` +
+			`"permission_request_url":"https://ztna.example/perm",` +
+			`"isolation_box_url":"https://ztna.example/iso",` +
+			`"guest_apply_url":"https://ztna.example/guest"` +
+			`}}`,
+	})
+	cc, err := newControlClient(srv.URL, "dev-1", "jwt-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	urls, err := cc.fetchPortalURLs(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for page, want := range map[string]string{
+		"":           "https://ztna.example/wb",
+		"workbench":  "https://ztna.example/wb",
+		"software":   "https://ztna.example/sw",
+		"permission": "https://ztna.example/perm",
+		"isolation":  "https://ztna.example/iso",
+		"guest":      "https://ztna.example/guest",
+	} {
+		if got := urls.page(page); got != want {
+			t.Errorf("page(%q) = %q, want %q", page, got, want)
+		}
+	}
+	urls.PortalAppWorkbenchURL = ""
+	if got := urls.page("workbench"); got != "https://ztna.example/wb-fallback" {
+		t.Errorf("workbench fallback = %q", got)
+	}
+}
+
 func TestFetchPOPs(t *testing.T) {
 	srv := serveJSON(t, map[string]string{
 		"GET /api/agent/v1/configs/ia": `{"code":0,"data":{"l1_proxy_servers":[
