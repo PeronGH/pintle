@@ -17,8 +17,15 @@ import (
 	"github.com/spf13/cobra"
 )
 
-// trayListen is fixed so that the system proxy stays valid when the target changes.
+// trayListen is fixed so that the system proxy stays valid when the route changes.
 const trayListen = "127.0.0.1:1080"
+
+// trayRoutes send what PA's rules cover to PA and the rest elsewhere.
+var trayRoutes = []struct{ label, rest string }{
+	{"PA+Direct", directLine},
+	{"PA+GA", "ga"},
+	{"PA+IA", "ia"},
+}
 
 //go:embed tray.png
 var trayIcon []byte
@@ -27,42 +34,33 @@ func newTrayCmd(authPath *string) *cobra.Command {
 	var foreground bool
 
 	cmd := &cobra.Command{
-		Use:   "tray [<target>[+<target>...]]...",
+		Use:   "tray",
 		Short: "Control a local proxy from a system tray icon",
 		Long: `Serve a mixed SOCKS5+HTTP proxy on ` + trayListen + `, controlled from a system tray icon.
 
 The command returns once the tray runs in the background. Its menu shows the latest log
-message, switches between the given targets (see "pintle listen"), registers the proxy as
-the system proxy, and logs in again with the saved settings. It starts on the first target.
+message, chooses the route, registers the proxy as the system proxy, and logs in again with
+the saved settings. The routes work like the targets of "pintle listen". Each line picks its
+fastest node unless one is pinned. The tray starts on the first route with no node pinned.
 
-Switching targets drops open connections. Choosing Off, logging in again, and quitting turn
-the system proxy off; earlier settings are not restored. If pintle was killed, which logging
-out of the desktop may do, tick and untick "System proxy" to clear what it left behind.`,
-		Example: `  pintle tray
-  pintle tray pa:us+direct ga`,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			if len(args) == 0 {
-				args = []string{"pa+ga", "pa+direct", "pa", "ga", "ia"}
-			}
-			chains := make([]targetChain, len(args))
-			for i, arg := range args {
-				var err error
-				if chains[i], err = parseTargetChain(arg); err != nil {
-					return err
-				}
-			}
+Changing the route or a node it uses drops open connections. Choosing Off, logging in again,
+and quitting turn the system proxy off; earlier settings are not restored. If pintle was
+killed, which logging out of the desktop may do, tick and untick "System proxy" to clear what
+it left behind.`,
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
 			if _, err := loadAuth(*authPath); err != nil {
 				return err
 			}
 			if foreground {
-				return runTray(cmd.Context(), *authPath, chains)
+				return runTray(cmd.Context(), *authPath)
 			}
 
 			exe, err := os.Executable()
 			if err != nil {
 				return err
 			}
-			child := exec.Command(exe, append([]string{"tray", "--foreground", "--auth", *authPath, "--"}, args...)...)
+			child := exec.Command(exe, "tray", "--foreground", "--auth", *authPath)
 			child.SysProcAttr = detachedProcAttr
 			return child.Start()
 		},
@@ -72,7 +70,7 @@ out of the desktop may do, tick and untick "System proxy" to clear what it left 
 	return cmd
 }
 
-func runTray(ctx context.Context, authPath string, chains []targetChain) error {
+func runTray(ctx context.Context, authPath string) error {
 	ctx, quit := context.WithCancel(ctx)
 	defer quit()
 
@@ -80,35 +78,36 @@ func runTray(ctx context.Context, authPath string, chains []targetChain) error {
 	if err != nil {
 		return err
 	}
+	menu := systray.NewMenu()
 	t := trayControl{
 		authPath: authPath,
-		chains:   chains,
+		submenus: make(map[string]*systray.Menu),
+		pins:     make(map[string]map[string]*systray.MenuItem),
+		redraw:   func() { icon.SetMenu(menu) },
 		changed:  make(chan struct{}, 1),
 		login:    make(chan struct{}, 1),
 	}
-	// Menu callbacks must not block, and one pending signal is enough.
-	signal := func(ch chan struct{}) func() {
-		return func() {
-			select {
-			case ch <- struct{}{}:
-			default:
-			}
-		}
-	}
 
-	menu := systray.NewMenu()
 	status := menu.Add("Starting...", nil)
 	status.SetDisabled(true)
 	menu.AddSeparator()
-	t.off = menu.AddRadio("target", "Off", signal(t.changed))
-	for _, chain := range chains {
-		t.targets = append(t.targets, menu.AddRadio("target", chain.String(), signal(t.changed)))
+	t.off = menu.AddRadio("route", "Off", notify(t.changed))
+	for _, route := range trayRoutes {
+		t.routes = append(t.routes, menu.AddRadio("route", route.label, notify(t.changed)))
 	}
-	t.targets[0].SetChecked(true)
+	t.routes[0].SetChecked(true)
 	menu.AddSeparator()
-	t.system = menu.AddCheckbox("System proxy", false, signal(t.changed))
+	for _, line := range []string{"pa", "ga", "ia"} {
+		submenu := systray.NewMenu()
+		submenu.AddRadio("node", "Auto", notify(t.changed)).SetChecked(true)
+		menu.AddSubmenu(strings.ToUpper(line)+" node", submenu)
+		t.submenus[line] = submenu
+		t.pins[line] = make(map[string]*systray.MenuItem)
+	}
 	menu.AddSeparator()
-	menu.Add("Log in again", signal(t.login))
+	t.system = menu.AddCheckbox("System proxy", false, notify(t.changed))
+	menu.AddSeparator()
+	menu.Add("Log in again", notify(t.login))
 	menu.Add("Quit", quit)
 	icon.SetIcon(trayIcon).SetTemplateIcon(trayIcon).SetTooltip("pintle").SetMenu(menu).Show()
 
@@ -126,6 +125,16 @@ func runTray(ctx context.Context, authPath string, chains []targetChain) error {
 	return err
 }
 
+// notify returns a menu callback, which must not block. One pending signal is enough.
+func notify(ch chan struct{}) func() {
+	return func() {
+		select {
+		case ch <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // labelWriter shows each write as the label of a menu item.
 type labelWriter struct{ item *systray.MenuItem }
 
@@ -137,38 +146,93 @@ func (w labelWriter) Write(p []byte) (int, error) {
 // trayControl makes the proxy follow the menu, whose items hold the wanted state.
 type trayControl struct {
 	authPath string
-	chains   []targetChain
-	targets  []*systray.MenuItem // one for each chain, in a radio group with off
+	routes   []*systray.MenuItem // one for each of trayRoutes, in a radio group with off
 	off      *systray.MenuItem
+	submenus map[string]*systray.Menu                // by line
+	pins     map[string]map[string]*systray.MenuItem // by line and POP server
+	redraw   func()                                  // shows items added to submenus
 	system   *systray.MenuItem
 	changed  chan struct{}
 	login    chan struct{}
 }
 
+// selected returns the targets of the chosen route, or nil for Off.
+func (t *trayControl) selected() targetChain {
+	i := slices.IndexFunc(t.routes, (*systray.MenuItem).IsChecked)
+	if i < 0 {
+		return nil
+	}
+	chain := targetChain{{Line: "pa"}, {Line: trayRoutes[i].rest}}
+	for i := range chain {
+		for server, item := range t.pins[chain[i].Line] {
+			if item.IsChecked() {
+				chain[i].Server = server
+			}
+		}
+	}
+	return chain
+}
+
+func (t *trayControl) fetchNodes(ctx context.Context) (map[string]lineConfig, error) {
+	auth, err := loadAuth(t.authPath)
+	if err != nil {
+		return nil, err
+	}
+	cc, err := auth.controlClient()
+	if err != nil {
+		return nil, err
+	}
+	return cc.fetchLines(ctx, tunnelLines)
+}
+
+// addNodes offers the nodes in configs that the submenus lack.
+func (t *trayControl) addNodes(configs map[string]lineConfig) {
+	for line, cfg := range configs {
+		for _, pop := range cfg.POPs {
+			if t.pins[line][pop.Server] != nil {
+				continue
+			}
+			label := strings.TrimPrefix(pop.Server, "https://")
+			if pop.Region != "" {
+				label += " (" + pop.Region + ")"
+			}
+			t.pins[line][pop.Server] = t.submenus[line].AddRadio("node", label, notify(t.changed))
+		}
+	}
+	t.redraw()
+}
+
 func (t *trayControl) run(ctx context.Context) {
-	const none = -1
 	var (
-		session   task // serves the current target or logs in
+		session   task // serves the current route or logs in
 		loggingIn bool
-		current   = none // index of the target when the session started
-		system    task   // holds the system proxy
+		current   targetChain // selected when the session started
+		system    task        // holds the system proxy
+		nodes     task        // fetches configs
+		configs   map[string]lineConfig
 	)
+	defer nodes.stop()
 	defer session.stop()
 	defer system.stop()
 	for {
-		if selected := slices.IndexFunc(t.targets, (*systray.MenuItem).IsChecked); selected != current {
+		if selected := t.selected(); !slices.Equal(selected, current) {
 			session.stop()
 			current, loggingIn = selected, false
-			if selected != none {
+			if selected != nil {
 				session.start(ctx, func(ctx context.Context) error {
 					return runListen(ctx, listenOptions{
 						tunnelOptions: tunnelOptions{AuthPath: t.authPath},
-						Specs:         []listenSpec{{Listen: trayListen, Targets: t.chains[selected]}},
+						Specs:         []listenSpec{{Listen: trayListen, Targets: selected}},
 					})
+				})
+				nodes.stop()
+				nodes.start(ctx, func(ctx context.Context) (err error) {
+					configs, err = t.fetchNodes(ctx)
+					return err
 				})
 			}
 		}
-		if !t.system.IsChecked() || current == none || loggingIn {
+		if !t.system.IsChecked() || current == nil || loggingIn {
 			system.stop()
 		} else if system.done == nil {
 			system.start(ctx, func(ctx context.Context) error {
@@ -193,7 +257,10 @@ func (t *trayControl) run(ctx context.Context) {
 			if session.stop() {
 				t.off.SetChecked(true)
 			}
-			current, loggingIn = none, false
+			current, loggingIn = nil, false
+		case <-nodes.done:
+			nodes.stop()
+			t.addNodes(configs)
 		case <-system.done:
 			if system.stop() {
 				t.system.SetChecked(false)
