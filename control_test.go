@@ -38,6 +38,29 @@ func TestFetchUserAttr(t *testing.T) {
 	}
 }
 
+func TestFetchUserInfoAndSelfTerminal(t *testing.T) {
+	srv := serveJSON(t, map[string]string{
+		"GET /innerApi/v1/idp/userinfo": `{"code":200,"data":{"employee_id":"emp_1","user_name":"Alice","email":"alice@example.com","departments":[{"name":"eng"}]}}`,
+		"GET /innerApi/v1/spaController/terminal/ops/getDeviceList": `{"code":200,"data":{"terminals":[` +
+			`{"dev_sn":"other","is_self":0,"te_name":"other-box"},` +
+			`{"dev_sn":"dev-1","is_self":1,"te_name":"my-box","extra":42}` +
+			`]}}`,
+	})
+	cc, err := newControlClient(srv.URL, "dev-1", "jwt-tok")
+	if err != nil {
+		t.Fatal(err)
+	}
+	info, err := cc.fetchUserInfo(t.Context())
+	if err != nil || info.UserName != "Alice" || info.Email != "alice@example.com" || len(info.Departments) != 1 || info.Departments[0].Name != "eng" {
+		t.Fatalf("fetchUserInfo = %+v, err=%v", info, err)
+	}
+	term, err := cc.fetchSelfTerminal(t.Context())
+	want := `{"dev_sn":"dev-1","is_self":1,"te_name":"my-box","extra":42}`
+	if err != nil || string(term) != want {
+		t.Fatalf("fetchSelfTerminal = %s, err=%v; want %s", term, err, want)
+	}
+}
+
 func TestFetchPOPs(t *testing.T) {
 	srv := serveJSON(t, map[string]string{
 		"GET /api/agent/v1/configs/ia": `{"code":0,"data":{"l1_proxy_servers":[

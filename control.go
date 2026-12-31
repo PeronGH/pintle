@@ -201,6 +201,49 @@ func (c *controlClient) fetchUserAttr(ctx context.Context) (json.RawMessage, err
 	return attr, err
 }
 
+type userInfo struct {
+	EmployeeID   string `json:"employee_id"`
+	EmployeeName string `json:"employee_name"`
+	DisplayName  string `json:"display_name"`
+	UserName     string `json:"user_name"`
+	Email        string `json:"email"`
+	Mobile       string `json:"mobile"`
+	Departments  []struct {
+		Name string `json:"name"`
+	} `json:"departments"`
+}
+
+func (c *controlClient) fetchUserInfo(ctx context.Context) (userInfo, error) {
+	return callAPI[userInfo](ctx, c, http.MethodGet, "/innerApi/v1/idp/userinfo", nil)
+}
+
+func (c *controlClient) fetchSelfTerminal(ctx context.Context) (json.RawMessage, error) {
+	type list struct {
+		Terminals []json.RawMessage `json:"terminals"`
+	}
+	resp, err := callAPI[list](ctx, c, http.MethodGet, "/innerApi/v1/spaController/terminal/ops/getDeviceList", nil)
+	if err != nil {
+		return nil, err
+	}
+	var bySN json.RawMessage
+	for _, raw := range resp.Terminals {
+		var meta struct {
+			IsSelf int    `json:"is_self"`
+			DevSN  string `json:"dev_sn"`
+		}
+		if json.Unmarshal(raw, &meta) != nil {
+			continue
+		}
+		if meta.IsSelf == 1 {
+			return raw, nil
+		}
+		if meta.DevSN == c.deviceID {
+			bySN = raw
+		}
+	}
+	return bySN, nil
+}
+
 func (c *controlClient) fetchLine(ctx context.Context, line string) (lineConfig, error) {
 	switch line {
 	case "ia":

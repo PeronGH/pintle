@@ -10,6 +10,10 @@ Install with `brew install PeronGH/tap/pintle`, [winget](https://github.com/Pero
 # Authenticate via browser SSO and save the session in your user config directory (see --auth)
 pintle login --server https://ztna.example.com:8443 --corp acme
 
+# Confirm login and inspect how the control plane sees this device
+pintle whoami
+pintle device
+
 # Listen on one or more local ports (TCP and UDP on each port: <listen>=<line>[:<groups>][@<server>][+...][/<remote>])
 pintle listen 1080=ga 1081=pa 1082=pa:us
 pintle listen 0.0.0.0:1080=ga@198.51.100.10:2115 18080=pa/app.internal:443

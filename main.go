@@ -14,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"text/tabwriter"
 	"time"
@@ -47,7 +48,7 @@ func newRootCmd() *cobra.Command {
 	}
 
 	rootCmd.PersistentFlags().StringVar(&authPath, "auth", defaultAuthPath(), "path to auth JSON file")
-	rootCmd.AddCommand(newListenCmd(&authPath), newPingCmd(&authPath), newLoginCmd(&authPath), newServersCmd(&authPath), newRulesCmd(&authPath), newNACCmd(&authPath))
+	rootCmd.AddCommand(newListenCmd(&authPath), newPingCmd(&authPath), newLoginCmd(&authPath), newWhoamiCmd(&authPath), newDeviceCmd(&authPath), newServersCmd(&authPath), newRulesCmd(&authPath), newNACCmd(&authPath))
 	return rootCmd
 }
 
@@ -194,6 +195,98 @@ func runLogin(ctx context.Context, authPath string, opts loginOptions) error {
 	}
 	fmt.Fprintf(opts.Out, "Saved auth to %s (%s)\n", authPath, auth.summary())
 	return nil
+}
+
+func newWhoamiCmd(authPath *string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "whoami",
+		Short: "Verify saved credentials and show the logged-in user",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			auth, err := loadAuth(*authPath)
+			if err != nil {
+				return err
+			}
+			cc, err := auth.controlClient()
+			if err != nil {
+				return err
+			}
+			info, err := cc.fetchUserInfo(cmd.Context())
+			if err != nil {
+				return err
+			}
+			var depts []string
+			for _, d := range info.Departments {
+				if name := strings.TrimSpace(d.Name); name != "" {
+					depts = append(depts, name)
+				}
+			}
+
+			tw := tabwriter.NewWriter(cmd.OutOrStdout(), 0, 0, 2, ' ', 0)
+			rows := [][2]string{
+				{"User", cmp.Or(strings.TrimSpace(info.DisplayName), strings.TrimSpace(info.UserName), strings.TrimSpace(info.EmployeeName))},
+				{"Email", strings.TrimSpace(info.Email)},
+				{"Mobile", strings.TrimSpace(info.Mobile)},
+				{"Employee", strings.TrimSpace(info.EmployeeID)},
+				{"Department", strings.Join(depts, ", ")},
+				{"Corp", auth.CorpCode},
+				{"Server", auth.ControlServer},
+				{"Device", auth.DeviceID},
+			}
+			for _, row := range rows {
+				if row[1] != "" {
+					fmt.Fprintf(tw, "%s:\t%s\n", row[0], row[1])
+				}
+			}
+			return tw.Flush()
+		},
+	}
+}
+
+func newDeviceCmd(authPath *string) *cobra.Command {
+	return &cobra.Command{
+		Use:   "device",
+		Short: "Show how the control plane sees this device (raw JSON)",
+		Args:  cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, _ []string) error {
+			auth, err := loadAuth(*authPath)
+			if err != nil {
+				return err
+			}
+			cc, err := auth.controlClient()
+			if err != nil {
+				return err
+			}
+
+			var (
+				wg      sync.WaitGroup
+				attr    json.RawMessage
+				attrErr error
+				term    json.RawMessage
+				termErr error
+			)
+			wg.Go(func() { attr, attrErr = cc.fetchUserAttr(cmd.Context()) })
+			wg.Go(func() { term, termErr = cc.fetchSelfTerminal(cmd.Context()) })
+			wg.Wait()
+
+			if attrErr != nil && termErr != nil {
+				return errors.Join(attrErr, termErr)
+			}
+			if err := errors.Join(attrErr, termErr); err != nil {
+				fmt.Fprintln(cmd.ErrOrStderr(), "warning:", err)
+			}
+			out := struct {
+				Attributes json.RawMessage `json:"attributes,omitempty"`
+				Terminal   json.RawMessage `json:"terminal,omitempty"`
+			}{
+				Attributes: attr,
+				Terminal:   term,
+			}
+			enc := json.NewEncoder(cmd.OutOrStdout())
+			enc.SetIndent("", "  ")
+			return enc.Encode(out)
+		},
+	}
 }
 
 func newServersCmd(authPath *string) *cobra.Command {
