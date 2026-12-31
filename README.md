@@ -16,7 +16,7 @@ pintle device
 pintle device list
 
 # Open an enterprise web portal page (workbench, software, permission, isolation, guest)
-pintle portal
+pintle portal workbench
 pintle portal permission --no-browser
 
 # Listen on one or more local ports (TCP and UDP on each port: <listen>=<line>[:<groups>][@<server>][+...][/<remote>])

@@ -318,46 +318,52 @@ func newDeviceCmd(authPath *string) *cobra.Command {
 	return cmd
 }
 
-var portalPages = []string{"workbench", "software", "permission", "isolation", "guest"}
-
 func newPortalCmd(authPath *string) *cobra.Command {
 	var noBrowser bool
 
 	cmd := &cobra.Command{
-		Use:       "portal [workbench|software|permission|isolation|guest]",
-		Short:     "Open an enterprise web portal page with a one-time SSO link",
-		Args:      cobra.MatchAll(cobra.MaximumNArgs(1), cobra.OnlyValidArgs),
-		ValidArgs: portalPages,
-		RunE: func(cmd *cobra.Command, args []string) error {
-			page := "workbench"
-			if len(args) == 1 {
-				page = args[0]
-			}
-			auth, err := loadAuth(*authPath)
-			if err != nil {
-				return err
-			}
-			cc, err := auth.controlClient()
-			if err != nil {
-				return err
-			}
-			urls, err := cc.fetchPortalURLs(cmd.Context())
-			if err != nil {
-				return err
-			}
-			target := urls.page(page)
-			if target == "" {
-				return fmt.Errorf("control plane did not return a URL for portal page %q", page)
-			}
-			fmt.Fprintln(cmd.OutOrStdout(), target)
-			if !noBrowser {
-				openBrowser(target)
-			}
-			return nil
-		},
+		Use:   "portal",
+		Short: "Open an enterprise web portal page with a one-time SSO link",
 	}
+	cmd.PersistentFlags().BoolVar(&noBrowser, "no-browser", false, "print the URL without launching a local browser")
 
-	cmd.Flags().BoolVar(&noBrowser, "no-browser", false, "print the URL without launching a local browser")
+	for _, p := range [][2]string{
+		{"workbench", "Open the application workbench"},
+		{"software", "Open the enterprise software center"},
+		{"permission", "Open the permission request page"},
+		{"isolation", "Open the file isolation box page"},
+		{"guest", "Open the guest access application page"},
+	} {
+		name := p[0]
+		cmd.AddCommand(&cobra.Command{
+			Use:   name,
+			Short: p[1],
+			Args:  cobra.NoArgs,
+			RunE: func(cmd *cobra.Command, _ []string) error {
+				auth, err := loadAuth(*authPath)
+				if err != nil {
+					return err
+				}
+				cc, err := auth.controlClient()
+				if err != nil {
+					return err
+				}
+				urls, err := cc.fetchPortalURLs(cmd.Context())
+				if err != nil {
+					return err
+				}
+				target := urls.page(name)
+				if target == "" {
+					return fmt.Errorf("control plane did not return a URL for portal page %q", name)
+				}
+				fmt.Fprintln(cmd.OutOrStdout(), target)
+				if !noBrowser {
+					openBrowser(target)
+				}
+				return nil
+			},
+		})
+	}
 	return cmd
 }
 
