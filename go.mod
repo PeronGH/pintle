@@ -3,7 +3,7 @@ module github.com/PeronGH/pintle
 go 1.27.5
 
 require (
-	github.com/PeronGH/chisel v0.0.0-20261229094114-42397567c05f
+	github.com/PeronGH/chisel v0.0.0-20261231172631-5a48a3b58638
 	github.com/gogpu/systray v0.4.3
 	github.com/sagernet/sing v0.9.6
 	github.com/spf13/cobra v1.10.2

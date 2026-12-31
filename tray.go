@@ -81,8 +81,7 @@ func runTray(ctx context.Context, authPath string) error {
 	menu := systray.NewMenu()
 	t := trayControl{
 		authPath: authPath,
-		submenus: make(map[string]*systray.Menu),
-		pins:     make(map[string]map[string]*systray.MenuItem),
+		lines:    make(map[string]*trayLine),
 		redraw:   func() { icon.SetMenu(menu) },
 		changed:  make(chan struct{}, 1),
 		login:    make(chan struct{}, 1),
@@ -98,11 +97,14 @@ func runTray(ctx context.Context, authPath string) error {
 	t.routes[0].SetChecked(true)
 	menu.AddSeparator()
 	for _, line := range []string{"pa", "ga", "ia"} {
-		submenu := systray.NewMenu()
-		submenu.AddRadio("node", "Auto", notify(t.changed)).SetChecked(true)
-		menu.AddSubmenu(strings.ToUpper(line)+" node", submenu)
-		t.submenus[line] = submenu
-		t.pins[line] = make(map[string]*systray.MenuItem)
+		nodes := systray.NewMenu()
+		nodes.AddRadio("node", "Auto", notify(t.changed)).SetChecked(true)
+		t.lines[line] = &trayLine{
+			label: strings.ToUpper(line) + " node",
+			menu:  nodes,
+			pins:  make(map[string]*systray.MenuItem),
+		}
+		t.lines[line].item = menu.AddSubmenu(t.lines[line].label, nodes)
 	}
 	menu.AddSeparator()
 	t.system = menu.AddCheckbox("System proxy", false, notify(t.changed))
@@ -143,14 +145,25 @@ func (w labelWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+// trayLine is the submenu that picks a line's node.
+type trayLine struct {
+	label string
+	item  *systray.MenuItem // opens menu and shows the state of the line's tunnel
+	menu  *systray.Menu
+	pins  map[string]*systray.MenuItem // by POP server
+}
+
+func (l *trayLine) showState(state string) {
+	l.item.SetLabel(l.label + " (" + state + ")")
+}
+
 // trayControl makes the proxy follow the menu, whose items hold the wanted state.
 type trayControl struct {
 	authPath string
 	routes   []*systray.MenuItem // one for each of trayRoutes, in a radio group with off
 	off      *systray.MenuItem
-	submenus map[string]*systray.Menu                // by line
-	pins     map[string]map[string]*systray.MenuItem // by line and POP server
-	redraw   func()                                  // shows items added to submenus
+	lines    map[string]*trayLine
+	redraw   func() // shows items added to submenus
 	system   *systray.MenuItem
 	changed  chan struct{}
 	login    chan struct{}
@@ -164,13 +177,39 @@ func (t *trayControl) selected() targetChain {
 	}
 	chain := targetChain{{Line: "pa"}, {Line: trayRoutes[i].rest}}
 	for i := range chain {
-		for server, item := range t.pins[chain[i].Line] {
-			if item.IsChecked() {
-				chain[i].Server = server
+		if line := t.lines[chain[i].Line]; line != nil {
+			for server, item := range line.pins {
+				if item.IsChecked() {
+					chain[i].Server = server
+				}
 			}
 		}
 	}
 	return chain
+}
+
+// serve runs the proxy over chain and shows the state of its tunnels.
+func (t *trayControl) serve(ctx context.Context, chain targetChain) error {
+	for _, target := range chain {
+		if line := t.lines[target.Line]; line != nil {
+			line.showState("connecting")
+			defer line.item.SetLabel(line.label)
+		}
+	}
+	return runListen(ctx, listenOptions{
+		tunnelOptions: tunnelOptions{
+			AuthPath: t.authPath,
+			OnConnState: func(line string, connected bool, err error) {
+				if connected {
+					t.lines[line].showState("connected")
+					return
+				}
+				reason, _, _ := strings.Cut(err.Error(), "\n") // one line for each POP tried
+				t.lines[line].showState("reconnecting: " + reason)
+			},
+		},
+		Specs: []listenSpec{{Listen: trayListen, Targets: chain}},
+	})
 }
 
 func (t *trayControl) fetchNodes(ctx context.Context) (map[string]lineConfig, error) {
@@ -187,16 +226,17 @@ func (t *trayControl) fetchNodes(ctx context.Context) (map[string]lineConfig, er
 
 // addNodes offers the nodes in configs that the submenus lack.
 func (t *trayControl) addNodes(configs map[string]lineConfig) {
-	for line, cfg := range configs {
+	for name, cfg := range configs {
+		line := t.lines[name]
 		for _, pop := range cfg.POPs {
-			if t.pins[line][pop.Server] != nil {
+			if line.pins[pop.Server] != nil {
 				continue
 			}
 			label := strings.TrimPrefix(pop.Server, "https://")
 			if pop.Region != "" {
 				label += " (" + pop.Region + ")"
 			}
-			t.pins[line][pop.Server] = t.submenus[line].AddRadio("node", label, notify(t.changed))
+			line.pins[pop.Server] = line.menu.AddRadio("node", label, notify(t.changed))
 		}
 	}
 	t.redraw()
@@ -219,12 +259,7 @@ func (t *trayControl) run(ctx context.Context) {
 			session.stop()
 			current, loggingIn = selected, false
 			if selected != nil {
-				session.start(ctx, func(ctx context.Context) error {
-					return runListen(ctx, listenOptions{
-						tunnelOptions: tunnelOptions{AuthPath: t.authPath},
-						Specs:         []listenSpec{{Listen: trayListen, Targets: selected}},
-					})
-				})
+				session.start(ctx, func(ctx context.Context) error { return t.serve(ctx, selected) })
 				nodes.stop()
 				nodes.start(ctx, func(ctx context.Context) (err error) {
 					configs, err = t.fetchNodes(ctx)

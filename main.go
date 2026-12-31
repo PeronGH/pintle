@@ -490,6 +490,7 @@ type tunnelOptions struct {
 	AuthPath      string
 	UpstreamProxy string
 	Verbose       bool
+	OnConnState   func(line string, connected bool, err error) // optional
 }
 
 // systemListen is the listen address that registers the listener as the system proxy.
@@ -859,6 +860,11 @@ func newTunnelClient(cc *controlClient, opts tunnelOptions, target tunnelTarget,
 		MaxRetryInterval: 5 * time.Second,
 		Proxy:            opts.UpstreamProxy,
 		DialTLSContext:   dialTLS,
+		OnConnState: func(connected bool, err error) {
+			if opts.OnConnState != nil {
+				opts.OnConnState(target.Line, connected, err)
+			}
+		},
 		TLS: chclient.TLSConfig{
 			SkipVerify: true,
 		},
