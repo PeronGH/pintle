@@ -8,7 +8,6 @@ import (
 	"log"
 	"os"
 	"os/exec"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -35,10 +34,10 @@ func newTrayCmd(authPath *string) *cobra.Command {
 		Short: "Control the system proxy from a tray icon",
 		Long: `Control the system proxy from a tray icon.
 
-The command returns once the tray runs in the background, and fails if the user already runs
-one. Choosing a route in its menu works like "pintle listen system=<route>", and Off, the
-initial choice, stops that. Each line picks its fastest node unless one is pinned. The menu
-also shows the latest log message and the node or state of each line in use.
+The command returns once the tray runs in the background. Choosing a route in its menu works
+like "pintle listen system=<route>", and Off, the initial choice, stops that. Each line picks
+its fastest node unless one is pinned. The menu also shows the latest log message and the
+node or state of each line in use.
 
 Changing the route or a node it uses drops open connections. Choosing Off and quitting turn
 the system proxy off; earlier settings are not restored. If pintle was killed, which logging
@@ -49,15 +48,9 @@ needs an admin account.`,
 			if _, err := loadAuth(*authPath); err != nil {
 				return err
 			}
-			lock, err := lockTray()
-			if err != nil {
-				return err
-			}
 			if foreground {
-				defer lock.Close()
 				return runTray(cmd.Context(), *authPath)
 			}
-			_ = lock.Close() // the child takes it
 
 			exe, err := os.Executable()
 			if err != nil {
@@ -71,19 +64,6 @@ needs an admin account.`,
 
 	cmd.Flags().BoolVar(&foreground, "foreground", false, "stay attached to the terminal and log to it")
 	return cmd
-}
-
-// lockTray fails if the user, who has only one system proxy, already runs a tray.
-func lockTray() (*os.File, error) {
-	dir := filepath.Dir(defaultAuthPath())
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		return nil, err
-	}
-	lock, err := lockFile(filepath.Join(dir, "tray.lock"))
-	if errors.Is(err, errFileLocked) {
-		return nil, errors.New("the tray is already running")
-	}
-	return lock, err
 }
 
 func runTray(ctx context.Context, authPath string) error {
