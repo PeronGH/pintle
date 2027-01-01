@@ -77,7 +77,7 @@ and the last one takes everything else. The rules are loaded once at startup:
   - Domain rules need the client to send host names (e.g. socks5h), and IP rules only match
     literal addresses, because pintle does not resolve names to match rules.
 
-"system" listens on a free local port and registers it as the current user's system proxy.
+"system" listens on ` + systemProxyAddr + ` and registers it as the current user's system proxy.
 On exit the system proxy is turned off; earlier settings are not restored. If pintle was
 killed, run it again to replace or clear what it left behind. macOS needs an admin account.`,
 		Example: `  pintle listen 1080=ga 1081=pa
@@ -496,6 +496,10 @@ type tunnelOptions struct {
 // systemListen is the listen address that registers the listener as the system proxy.
 const systemListen = "system"
 
+// systemProxyAddr is where systemListen listens. Its port is unassigned by IANA and below
+// the ranges that systems pick ephemeral ports from.
+const systemProxyAddr = "127.0.0.1:17468"
+
 // directLine is the listen target that bypasses the tunnels.
 const directLine = "direct"
 
@@ -660,10 +664,39 @@ func parseListenAddr(raw string) (string, error) {
 }
 
 func runListen(ctx context.Context, opts listenOptions) error {
+	type boundListener struct {
+		ln   net.Listener
+		udp  *net.UDPConn
+		out  routes
+		spec listenSpec
+	}
+	bound := make([]boundListener, 0, len(opts.Specs))
+	defer func() {
+		for _, b := range bound {
+			_ = b.ln.Close()
+			_ = b.udp.Close()
+		}
+	}()
 	var targets []tunnelTarget
 	for _, spec := range opts.Specs {
+		addr := spec.Listen
+		if addr == systemListen {
+			addr = systemProxyAddr
+		}
+		ln, err := net.Listen("tcp", addr)
+		if err != nil {
+			return err
+		}
+		tcpAddr := ln.Addr().(*net.TCPAddr)
+		udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: tcpAddr.IP, Port: tcpAddr.Port, Zone: tcpAddr.Zone})
+		if err != nil {
+			_ = ln.Close()
+			return err
+		}
+		bound = append(bound, boundListener{ln: ln, udp: udpConn, spec: spec})
 		if spec.Listen == systemListen {
 			// Clear what a killed run left behind now, in case this one fails to start.
+			// Holding the port rules out that it belongs to a live run.
 			if err := clearSystemProxy(); err != nil {
 				return fmt.Errorf("clear system proxy: %w", err)
 			}
@@ -679,20 +712,7 @@ func runListen(ctx context.Context, opts listenOptions) error {
 		return err
 	}
 
-	type boundListener struct {
-		ln   net.Listener
-		udp  *net.UDPConn
-		out  routes
-		spec listenSpec
-	}
-	bound := make([]boundListener, 0, len(opts.Specs))
-	closeBound := func() {
-		for _, b := range bound {
-			_ = b.ln.Close()
-			_ = b.udp.Close()
-		}
-	}
-	for _, spec := range opts.Specs {
+	for i, spec := range opts.Specs {
 		out := make(routes, len(spec.Targets))
 		for i, target := range spec.Targets {
 			if target.Line == directLine {
@@ -705,27 +725,10 @@ func runListen(ctx context.Context, opts listenOptions) error {
 				continue // takes the rest whatever its rules
 			}
 			if out[i].rules, err = client.rules.parse(); err != nil {
-				closeBound()
 				return fmt.Errorf("parse %s rules: %w", target.Line, err)
 			}
 		}
-		addr := spec.Listen
-		if addr == systemListen {
-			addr = "127.0.0.1:0"
-		}
-		ln, err := net.Listen("tcp", addr)
-		if err != nil {
-			closeBound()
-			return err
-		}
-		tcpAddr := ln.Addr().(*net.TCPAddr)
-		udpConn, err := net.ListenUDP("udp", &net.UDPAddr{IP: tcpAddr.IP, Port: tcpAddr.Port, Zone: tcpAddr.Zone})
-		if err != nil {
-			_ = ln.Close()
-			closeBound()
-			return err
-		}
-		bound = append(bound, boundListener{ln: ln, udp: udpConn, out: out, spec: spec})
+		bound[i].out = out
 	}
 
 	logger := log.New(io.Discard, "", 0)
@@ -749,7 +752,6 @@ func runListen(ctx context.Context, opts listenOptions) error {
 	}
 	for _, client := range clients {
 		if err := client.Start(ctx); err != nil {
-			closeBound()
 			return err
 		}
 		g.Go(client.Wait)
