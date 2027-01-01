@@ -490,7 +490,7 @@ type tunnelOptions struct {
 	AuthPath      string
 	UpstreamProxy string
 	Verbose       bool
-	OnConnState   func(line string, connected bool, err error) // optional
+	OnConnState   func(line string, pop POP, connected bool, err error) // optional
 }
 
 // systemListen is the listen address that registers the listener as the system proxy.
@@ -846,8 +846,9 @@ func newTunnelClient(cc *controlClient, opts tunnelOptions, target tunnelTarget,
 			if latest, err := cc.fetchLine(ctx, target.Line); err == nil && len(latest.POPs) > 0 {
 				cfg = latest
 			}
-			pop, conn, err := racePOPs(ctx, cfg.POPs)
+			winner, conn, err := racePOPs(ctx, cfg.POPs)
 			if err == nil {
+				pop = winner
 				log.Printf("%s: connecting via %s", target, pop.Server)
 			}
 			return conn, err
@@ -862,7 +863,7 @@ func newTunnelClient(cc *controlClient, opts tunnelOptions, target tunnelTarget,
 		DialTLSContext:   dialTLS,
 		OnConnState: func(connected bool, err error) {
 			if opts.OnConnState != nil {
-				opts.OnConnState(target.Line, connected, err)
+				opts.OnConnState(target.Line, pop, connected, err)
 			}
 		},
 		TLS: chclient.TLSConfig{

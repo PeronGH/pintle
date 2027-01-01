@@ -25,6 +25,15 @@ type POP struct {
 	Cluster string
 }
 
+// label names the POP for display.
+func (p POP) label() string {
+	label := strings.TrimPrefix(p.Server, "https://")
+	if p.Region != "" {
+		label += " (" + p.Region + ")"
+	}
+	return label
+}
+
 // ConnGroup describes a PA connector group returned by /api/agent/v1/configs/pa_v3.
 type ConnGroup struct {
 	GroupID string `json:"group_id"`

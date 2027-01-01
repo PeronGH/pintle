@@ -39,8 +39,8 @@ func newTrayCmd(authPath *string) *cobra.Command {
 The command returns once the tray runs in the background, and fails if the user already runs
 one. Choosing a route in its menu works like "pintle listen system=<route>", and Off, the
 initial choice, stops that. Each line picks its fastest node unless one is pinned. The menu
-also shows the latest log message and the state of each line in use, and logs in again with
-the saved settings.
+also shows the latest log message and the node or state of each line in use, and logs in
+again with the saved settings.
 
 Changing the route or a node it uses drops open connections. Choosing Off, logging in again,
 and quitting turn the system proxy off; earlier settings are not restored. If pintle was
@@ -214,9 +214,9 @@ func (t *trayControl) serve(ctx context.Context, chain targetChain) error {
 	return runListen(ctx, listenOptions{
 		tunnelOptions: tunnelOptions{
 			AuthPath: t.authPath,
-			OnConnState: func(line string, connected bool, err error) {
+			OnConnState: func(line string, pop POP, connected bool, err error) {
 				if connected {
-					t.lines[line].showState("connected")
+					t.lines[line].item.SetLabel(t.lines[line].label + ": " + pop.label())
 					return
 				}
 				reason, _, _ := strings.Cut(err.Error(), "\n") // one line for each POP tried
@@ -247,11 +247,7 @@ func (t *trayControl) addNodes(configs map[string]lineConfig) {
 			if line.pins[pop.Server] != nil {
 				continue
 			}
-			label := strings.TrimPrefix(pop.Server, "https://")
-			if pop.Region != "" {
-				label += " (" + pop.Region + ")"
-			}
-			line.pins[pop.Server] = line.menu.AddRadio("node", label, notify(t.changed))
+			line.pins[pop.Server] = line.menu.AddRadio("node", pop.label(), notify(t.changed))
 		}
 	}
 	t.redraw()
