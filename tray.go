@@ -12,7 +12,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/gogpu/systray"
 	"github.com/spf13/cobra"
@@ -39,13 +38,12 @@ func newTrayCmd(authPath *string) *cobra.Command {
 The command returns once the tray runs in the background, and fails if the user already runs
 one. Choosing a route in its menu works like "pintle listen system=<route>", and Off, the
 initial choice, stops that. Each line picks its fastest node unless one is pinned. The menu
-also shows the latest log message and the node or state of each line in use, and logs in
-again with the saved settings.
+also shows the latest log message and the node or state of each line in use.
 
-Changing the route or a node it uses drops open connections. Choosing Off, logging in again,
-and quitting turn the system proxy off; earlier settings are not restored. If pintle was
-killed, which logging out of the desktop may do, choose a route and then Off to clear what it
-left behind. macOS needs an admin account.`,
+Changing the route or a node it uses drops open connections. Choosing Off and quitting turn
+the system proxy off; earlier settings are not restored. If pintle was killed, which logging
+out of the desktop may do, choose a route and then Off to clear what it left behind. macOS
+needs an admin account.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if _, err := loadAuth(*authPath); err != nil {
@@ -102,7 +100,6 @@ func runTray(ctx context.Context, authPath string) error {
 		lines:    make(map[string]*trayLine),
 		redraw:   func() { icon.SetMenu(menu) },
 		changed:  make(chan struct{}, 1),
-		login:    make(chan struct{}, 1),
 	}
 
 	status := menu.Add("pintle", nil)
@@ -125,7 +122,6 @@ func runTray(ctx context.Context, authPath string) error {
 		t.lines[line].item = menu.AddSubmenu(t.lines[line].label, nodes)
 	}
 	menu.AddSeparator()
-	menu.Add("Log in again", notify(t.login))
 	menu.Add("Quit", quit)
 	icon.SetIcon(trayIcon).SetTemplateIcon(trayIcon).SetTooltip("pintle").SetMenu(menu).Show()
 
@@ -181,7 +177,6 @@ type trayControl struct {
 	lines    map[string]*trayLine
 	redraw   func() // shows items added to submenus
 	changed  chan struct{}
-	login    chan struct{}
 }
 
 // selected returns the targets of the chosen route, or nil for Off.
@@ -255,7 +250,7 @@ func (t *trayControl) addNodes(configs map[string]lineConfig) {
 
 func (t *trayControl) run(ctx context.Context) {
 	var (
-		session task        // serves the current route or logs in
+		session task        // serves the current route
 		current targetChain // selected when the session started
 		nodes   task        // fetches configs
 		configs map[string]lineConfig
@@ -284,17 +279,9 @@ func (t *trayControl) run(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-t.changed:
-		case <-t.login:
-			session.stop() // the browser must not depend on a tunnel that may need this login
-			session.start(ctx, func(ctx context.Context) error {
-				return runLogin(ctx, t.authPath, loginOptions{Timeout: 5 * time.Minute, Force: true, Out: log.Writer()})
-			})
 		case <-session.done:
-			if session.stop() {
-				t.off.SetChecked(true)
-			} else {
-				loadNodes()
-			}
+			session.stop()
+			t.off.SetChecked(true)
 			current = nil
 		case <-nodes.done:
 			nodes.stop()
@@ -319,18 +306,16 @@ func (t *task) start(ctx context.Context, run func(context.Context) error) {
 	}()
 }
 
-// stop ends the task if it is running, and logs and reports whether it failed.
-func (t *task) stop() (failed bool) {
+// stop ends the task if it is running, and logs its failure.
+func (t *task) stop() {
 	if t.done == nil {
-		return false
+		return
 	}
 	t.cancel()
 	<-t.done
 	err := t.err
 	*t = task{}
-	if err == nil || errors.Is(err, context.Canceled) {
-		return false
+	if err != nil && !errors.Is(err, context.Canceled) {
+		log.Print(err)
 	}
-	log.Print(err)
-	return true
 }
